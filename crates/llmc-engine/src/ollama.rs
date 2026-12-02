@@ -162,6 +162,9 @@ impl Backend for Ollama {
         if let Some(seed) = s.seed {
             options.insert("seed".into(), json!(seed));
         }
+        if !s.stop.is_empty() {
+            options.insert("stop".into(), json!(s.stop));
+        }
         if let Some(c) = req.load.context_length {
             options.insert("num_ctx".into(), json!(c));
         }

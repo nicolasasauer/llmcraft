@@ -22,9 +22,54 @@ pub use session::{GenEvent, GenerateParams, Session, Stats, StopReason};
 pub use template::{ChatTemplate, Family, Msg, Role};
 pub use tokenizer::{Segment, Tokenizer};
 
-/// Rechen-Threads der Engine (Vorgabe: alle logischen Kerne).
+pub use quant::{kernel, Kernel};
+
+/// Rechen-Threads der Engine.
+///
+/// Vorgabe sind die physischen Kerne, auf Apple Silicon nur die
+/// Leistungskerne: Hyperthreads und Effizienzkerne bremsen diese Art Rechnung
+/// eher, als dass sie helfen. `LLMCRAFT_THREADS` setzt die Zahl von Hand.
 pub fn threads() -> usize {
-    rayon::current_num_threads()
+    pool().current_num_threads()
+}
+
+/// Der eigene Thread-Pool der Engine (getrennt vom globalen, damit die
+/// Einstellung nicht mit anderem Code im selben Prozess kollidiert).
+pub(crate) fn pool() -> &'static rayon::ThreadPool {
+    use std::sync::OnceLock;
+    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(default_threads())
+            .thread_name(|i| format!("llmc-infer-{i}"))
+            .build()
+            .expect("Thread-Pool der Engine")
+    })
+}
+
+fn default_threads() -> usize {
+    let available = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    if let Some(n) = std::env::var("LLMCRAFT_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+        if n >= 1 {
+            return n.min(256);
+        }
+    }
+    // `available` berücksichtigt Begrenzungen (Container, Affinität), die Zahl
+    // der physischen Kerne nicht: das Kleinere von beiden gilt.
+    performance_cores().unwrap_or_else(num_cpus::get_physical).clamp(1, available)
+}
+
+/// Apple Silicon: Zahl der Leistungskerne. Sonst `None`.
+fn performance_cores() -> Option<usize> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("/usr/sbin/sysctl").args(["-n", "hw.perflevel0.physicalcpu"]).output().ok()?;
+        String::from_utf8_lossy(&out.stdout).trim().parse::<usize>().ok().filter(|&n| n >= 1)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
 }
 
 /// Kann die Engine ein Modell mit diesem GGUF-Kopf rechnen? `Err` nennt den Grund.

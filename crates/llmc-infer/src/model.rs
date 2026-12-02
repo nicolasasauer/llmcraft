@@ -35,6 +35,7 @@ pub struct Config {
     pub rope_base: f32,
     pub rope_freq_scale: f32,
     pub rope_base_swa: f32,
+    pub rope_freq_scale_swa: f32,
     pub rope_neox: bool,
     pub ctx_train: usize,
     pub embed_scale: Option<f32>,
@@ -67,7 +68,9 @@ impl Config {
         let eps = g.f64(&k("attention.layer_norm_rms_epsilon")).unwrap_or(1e-5) as f32;
         let rope_dims = g.u64(&k("rope.dimension_count")).map(|v| v as usize).unwrap_or(head_dim_k);
         let rope_base = g.f64(&k("rope.freq_base")).unwrap_or(10_000.0) as f32;
-        let rope_base_swa = g.f64(&k("rope.freq_base_swa")).unwrap_or(10_000.0) as f32;
+        let gemma2 = arch == "gemma2";
+        // Gemma 2 dreht in Fensterschichten wie überall, Gemma 3 dort mit eigener Basis (wie llama.cpp).
+        let rope_base_swa = g.f64(&k("rope.freq_base_swa")).map(|v| v as f32).unwrap_or(if gemma2 { rope_base } else { 10_000.0 });
         let scaling = g.str(&k("rope.scaling.type")).unwrap_or("none");
         let factor = g.f64(&k("rope.scaling.factor")).or_else(|| g.f64(&k("rope.scale_linear"))).unwrap_or(1.0);
         let rope_freq_scale = match scaling {
@@ -75,7 +78,20 @@ impl Config {
             "yarn" | "longrope" => return Err(format!("RoPE-Skalierung {scaling:?} wird noch nicht unterstützt")),
             _ => 1.0,
         };
+        let rope_freq_scale_swa = if gemma2 { rope_freq_scale } else { 1.0 };
         let ctx_train = g.u64(&k("context_length")).unwrap_or(4096) as usize;
+        if n_embd == 0 || n_layer == 0 || n_head == 0 || head_dim_k == 0 || head_dim_v == 0 {
+            return Err("Modellgrößen in den Metadaten sind null".into());
+        }
+        if n_head_kv.iter().any(|&h| h == 0 || !n_head.is_multiple_of(h)) {
+            return Err(format!("{} passt nicht zu {} Köpfen", k("attention.head_count_kv"), n_head));
+        }
+        if rope_dims == 0 || !rope_dims.is_multiple_of(2) || rope_dims > head_dim_k {
+            return Err(format!("{} = {rope_dims} passt nicht zur Kopfbreite {head_dim_k}", k("rope.dimension_count")));
+        }
+        if !(eps.is_finite() && rope_base.is_finite() && rope_base > 0.0 && rope_base_swa > 0.0) {
+            return Err("Normierungs- oder RoPE-Werte in den Metadaten sind ungültig".into());
+        }
         let gemma = arch.starts_with("gemma");
         let rope_neox = arch != "llama" && arch != "mistral";
 
@@ -87,7 +103,16 @@ impl Config {
             1.0 / (head_dim_k as f32).sqrt()
         };
 
-        let swa_window = g.u64(&k("attention.sliding_window")).map(|v| v as usize).filter(|&w| w > 0);
+        // Phi-3: Die Dateien tragen ein Fenster, das llama.cpp bewusst nicht anwendet
+        // (die Angabe der Konverter ist unzuverlässig). Gemma 2: Vorgabe 4096.
+        let swa_window = match arch.as_str() {
+            "phi3" => None,
+            _ => g
+                .u64(&k("attention.sliding_window"))
+                .map(|v| v as usize)
+                .or(gemma2.then_some(4096))
+                .filter(|&w| w > 0),
+        };
         let mut swa_layers = vec![false; n_layer];
         if let Some(_w) = swa_window {
             let pattern = match arch.as_str() {
@@ -128,13 +153,21 @@ impl Config {
             rope_base,
             rope_freq_scale,
             rope_base_swa,
+            rope_freq_scale_swa,
             rope_neox,
             ctx_train,
             embed_scale: gemma.then(|| (n_embd as f32).sqrt()),
             act: if gemma { Act::Gelu } else { Act::Silu },
             attn_scale,
-            attn_softcap: g.f64(&k("attn_logit_softcapping")).map(|v| v as f32).filter(|&v| v > 0.0 && arch == "gemma2"),
-            final_softcap: g.f64(&k("final_logit_softcapping")).map(|v| v as f32).filter(|&v| v > 0.0),
+            // Gemma 2 hat die Deckelung auch dann, wenn die Schlüssel fehlen (Vorgaben wie llama.cpp).
+            attn_softcap: gemma2
+                .then(|| g.f64(&k("attn_logit_softcapping")).map(|v| v as f32).unwrap_or(50.0))
+                .filter(|&v| v > 0.0),
+            final_softcap: g
+                .f64(&k("final_logit_softcapping"))
+                .map(|v| v as f32)
+                .or(gemma2.then_some(30.0))
+                .filter(|&v| v > 0.0),
             swa_window,
             swa_layers,
             arch,
@@ -238,14 +271,57 @@ impl Model {
             dequantize_row(tr.ty, file.data(tr), &mut v);
             v
         };
-        let norm = |name: &str| -> Result<Vec<f32>, String> { Ok(vecf(&t(name)?)) };
-        let opt_vec = |name: &str| -> Result<Option<Vec<f32>>, String> { Ok(opt(name)?.map(|tr| vecf(&tr))) };
 
+        // Jede Form wird gegen die Metadaten geprüft: Eine Datei, deren Tensoren
+        // nicht zu ihren Angaben passen, soll beim Laden scheitern und nicht
+        // später mitten in der Rechnung.
+        let used = std::cell::RefCell::new(std::collections::HashSet::<String>::new());
+        let mat = |name: &str, rows: usize, cols: usize| -> Result<TensorRef, String> {
+            let tr = t(name)?;
+            check_matrix(&tr, rows, cols)?;
+            used.borrow_mut().insert(name.to_string());
+            Ok(tr)
+        };
+        let opt_mat = |name: &str, rows: usize, cols: usize| -> Result<Option<TensorRef>, String> {
+            if opt(name)?.is_some() { mat(name, rows, cols).map(Some) } else { Ok(None) }
+        };
+        let vector = |name: &str, len: usize| -> Result<Vec<f32>, String> {
+            let tr = t(name)?;
+            if tr.elements() != len {
+                return Err(format!("Tensor {name} hat {} Werte, erwartet sind {len}", tr.elements()));
+            }
+            used.borrow_mut().insert(name.to_string());
+            let v = vecf(&tr);
+            if v.iter().any(|x| !x.is_finite()) {
+                return Err(format!("Tensor {name} enthält ungültige Werte (NaN oder unendlich)"));
+            }
+            Ok(v)
+        };
+        let opt_vector = |name: &str, len: usize| -> Result<Option<Vec<f32>>, String> {
+            if opt(name)?.is_some() { vector(name, len).map(Some) } else { Ok(None) }
+        };
+
+        let d = cfg.n_embd;
+        let (hk, hv) = (cfg.head_dim_k, cfg.head_dim_v);
         let tok_embd = t("token_embd.weight")?;
         cfg.n_vocab = *tok_embd.dims.get(1).ok_or("token_embd.weight hat keine zweite Dimension")?;
-        let output = opt("output.weight")?.unwrap_or_else(|| tok_embd.clone());
-        let output_norm = norm("output_norm.weight")?;
-        let rope_factors = opt_vec("rope_freqs.weight")?;
+        check_matrix(&tok_embd, cfg.n_vocab, d)?;
+        if cfg.n_vocab == 0 {
+            return Err("token_embd.weight ist leer".into());
+        }
+        let output = opt_mat("output.weight", cfg.n_vocab, d)?.unwrap_or_else(|| tok_embd.clone());
+        let output_norm = vector("output_norm.weight", d)?;
+        let rope_factors = match opt("rope_freqs.weight")? {
+            Some(tr) if tr.elements() >= cfg.rope_dims / 2 => {
+                let v = vecf(&tr);
+                if v.iter().any(|x| !x.is_finite() || *x == 0.0) {
+                    return Err("rope_freqs.weight enthält ungültige Werte".into());
+                }
+                Some(v)
+            }
+            Some(tr) => return Err(format!("rope_freqs.weight hat {} Werte, nötig sind {}", tr.elements(), cfg.rope_dims / 2)),
+            None => None,
+        };
         if file.tensors.contains_key("rope_factors_long.weight") {
             return Err("Modelle mit LongRoPE (z. B. Phi-3 128k) kann die eigene Engine noch nicht rechnen".into());
         }
@@ -253,35 +329,52 @@ impl Model {
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for i in 0..cfg.n_layer {
             let p = |s: &str| format!("blk.{i}.{s}");
-            let wqkv = opt(&p("attn_qkv.weight"))?;
+            let nkv = cfg.n_head_kv[i];
+            let (qd, kd, vd, ff) = (cfg.n_head * hk, nkv * hk, nkv * hv, cfg.n_ff[i]);
+            let wqkv = opt_mat(&p("attn_qkv.weight"), qd + kd + vd, d)?;
             let (wq, wk, wv) = if wqkv.is_some() {
                 (None, None, None)
             } else {
-                (Some(t(&p("attn_q.weight"))?), Some(t(&p("attn_k.weight"))?), Some(t(&p("attn_v.weight"))?))
+                (
+                    Some(mat(&p("attn_q.weight"), qd, d)?),
+                    Some(mat(&p("attn_k.weight"), kd, d)?),
+                    Some(mat(&p("attn_v.weight"), vd, d)?),
+                )
             };
-            let post_attn_norm = opt_vec(&p("post_attention_norm.weight"))?;
+            let gate = opt_mat(&p("ffn_gate.weight"), ff, d)?;
+            // Ohne eigenes Gate stecken Gate und Up in einer Matrix (Phi-3).
+            let up = mat(&p("ffn_up.weight"), if gate.is_some() { ff } else { 2 * ff }, d)?;
             layers.push(Layer {
-                attn_norm: norm(&p("attn_norm.weight"))?,
+                attn_norm: vector(&p("attn_norm.weight"), d)?,
                 wq,
                 wk,
                 wv,
                 wqkv,
-                bq: opt_vec(&p("attn_q.bias"))?,
-                bk: opt_vec(&p("attn_k.bias"))?,
-                bv: opt_vec(&p("attn_v.bias"))?,
-                q_norm: opt_vec(&p("attn_q_norm.weight"))?,
-                k_norm: opt_vec(&p("attn_k_norm.weight"))?,
-                wo: t(&p("attn_output.weight"))?,
-                post_attn_norm,
-                ffn_norm: norm(&p("ffn_norm.weight"))?,
-                gate: opt(&p("ffn_gate.weight"))?,
-                up: t(&p("ffn_up.weight"))?,
-                down: t(&p("ffn_down.weight"))?,
-                post_ffn_norm: opt_vec(&p("post_ffw_norm.weight"))?,
+                bq: opt_vector(&p("attn_q.bias"), qd)?,
+                bk: opt_vector(&p("attn_k.bias"), kd)?,
+                bv: opt_vector(&p("attn_v.bias"), vd)?,
+                q_norm: opt_vector(&p("attn_q_norm.weight"), hk)?,
+                k_norm: opt_vector(&p("attn_k_norm.weight"), hk)?,
+                wo: mat(&p("attn_output.weight"), d, cfg.n_head * hv)?,
+                post_attn_norm: opt_vector(&p("post_attention_norm.weight"), d)?,
+                ffn_norm: vector(&p("ffn_norm.weight"), d)?,
+                gate,
+                up,
+                down: mat(&p("ffn_down.weight"), d, ff)?,
+                post_ffn_norm: opt_vector(&p("post_ffw_norm.weight"), d)?,
             });
         }
         if file.tensors.keys().any(|k| k.contains("_exps")) {
             return Err("Mixture-of-Experts-Modelle kann die eigene Engine noch nicht rechnen".into());
+        }
+        // Ein Bias, den die Rechnung nicht kennt, würde stillschweigend fehlen
+        // und die Ergebnisse verfälschen: lieber ablehnen.
+        let used = used.into_inner();
+        let mut stray: Vec<&String> =
+            file.tensors.keys().filter(|k| k.ends_with(".bias") && !used.contains(*k)).collect();
+        stray.sort();
+        if let Some(name) = stray.first() {
+            return Err(format!("Tensor {name} wird von der eigenen Engine noch nicht berücksichtigt"));
         }
         Ok(Model { file, cfg, tok_embd, output, output_norm, rope_factors, layers })
     }
@@ -308,26 +401,47 @@ impl Model {
     /// Rechnet `tokens` ab Position `cache.len` und gibt die Logits des
     /// letzten Tokens zurück (mit `all`: die aller Tokens hintereinander).
     pub fn forward(&self, tokens: &[u32], cache: &mut KvCache, all: bool) -> Result<Vec<f32>, String> {
+        self.check_input(tokens, cache)?;
+        if tokens.is_empty() {
+            return Err("keine Tokens zu rechnen".into());
+        }
+        crate::pool().install(|| {
+            let mut out = Vec::new();
+            let chunks: Vec<&[u32]> = tokens.chunks(BATCH).collect();
+            for (ci, chunk) in chunks.iter().enumerate() {
+                let last = ci + 1 == chunks.len();
+                let want = if all { Some(true) } else if last { Some(false) } else { None };
+                if let Some(l) = self.forward_batch(chunk, cache, want)? {
+                    if all {
+                        out.extend(l);
+                    } else if last {
+                        out = l;
+                    }
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// Rechnet `tokens` in den Cache, ohne Logits zu bilden (Prompt-Stücke vor dem letzten).
+    pub fn feed(&self, tokens: &[u32], cache: &mut KvCache) -> Result<(), String> {
+        self.check_input(tokens, cache)?;
+        crate::pool().install(|| {
+            for chunk in tokens.chunks(BATCH) {
+                self.forward_batch(chunk, cache, None)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn check_input(&self, tokens: &[u32], cache: &KvCache) -> Result<(), String> {
         if cache.len + tokens.len() > cache.capacity {
             return Err(format!("Kontext voll: {} + {} Tokens > {}", cache.len, tokens.len(), cache.capacity));
         }
         if let Some(&bad) = tokens.iter().find(|&&t| t as usize >= self.cfg.n_vocab) {
             return Err(format!("Token {bad} liegt außerhalb des Vokabulars"));
         }
-        let mut out = Vec::new();
-        let chunks: Vec<&[u32]> = tokens.chunks(BATCH).collect();
-        for (ci, chunk) in chunks.iter().enumerate() {
-            let last = ci + 1 == chunks.len();
-            let want = if all { Some(true) } else if last { Some(false) } else { None };
-            if let Some(l) = self.forward_batch(chunk, cache, want)? {
-                if all {
-                    out.extend(l);
-                } else if last {
-                    out = l;
-                }
-            }
-        }
-        Ok(out)
+        Ok(())
     }
 
     /// `want`: `None` keine Logits, `Some(false)` nur das letzte Token, `Some(true)` alle.
@@ -383,7 +497,7 @@ impl Model {
             let rope = Rope {
                 dims: c.rope_dims,
                 base: if swa { c.rope_base_swa } else { c.rope_base },
-                freq_scale: if swa { 1.0 } else { c.rope_freq_scale },
+                freq_scale: if swa { c.rope_freq_scale_swa } else { c.rope_freq_scale },
                 neox: c.rope_neox,
                 factors: self.rope_factors.as_deref(),
             };
@@ -504,6 +618,20 @@ impl Model {
         }
         Ok(Some(logits))
     }
+}
+
+/// Prüft eine Gewichtsmatrix: Form wie erwartet und Zeilen aus ganzen Blöcken.
+fn check_matrix(t: &TensorRef, rows: usize, cols: usize) -> Result<(), String> {
+    if t.dims.len() != 2 || t.dims[0] != cols || t.dims[1] != rows {
+        return Err(format!(
+            "Tensor {} hat die Form {:?}, erwartet ist [{cols}, {rows}] (Metadaten und Gewichte passen nicht zusammen)",
+            t.name, t.dims
+        ));
+    }
+    if !cols.is_multiple_of(t.ty.block_len()) {
+        return Err(format!("Tensor {}: Zeilenlänge {cols} passt nicht in {}-Blöcke", t.name, t.ty.name()));
+    }
+    Ok(())
 }
 
 #[inline]

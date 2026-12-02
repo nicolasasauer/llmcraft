@@ -49,6 +49,9 @@ pub struct Sampling {
     pub top_p: Option<f32>,
     pub max_tokens: Option<u32>,
     pub seed: Option<u64>,
+    /// Texte, bei denen die Antwort endet (höchstens einige wenige).
+    #[serde(default)]
+    pub stop: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

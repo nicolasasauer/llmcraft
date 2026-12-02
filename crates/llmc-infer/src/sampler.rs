@@ -10,13 +10,14 @@ pub struct SamplerConfig {
     pub repeat_penalty: f32,
     /// So viele letzte Tokens zählen für die Wiederholungsstrafe.
     pub repeat_last_n: usize,
-    pub seed: u64,
+    /// `None`: bei jedem Lauf anders.
+    pub seed: Option<u64>,
 }
 
 impl Default for SamplerConfig {
     fn default() -> Self {
         // Vorgaben wie bei llama.cpp.
-        Self { temperature: 0.8, top_k: 40, top_p: 0.95, min_p: 0.05, repeat_penalty: 1.0, repeat_last_n: 64, seed: 0 }
+        Self { temperature: 0.8, top_k: 40, top_p: 0.95, min_p: 0.05, repeat_penalty: 1.0, repeat_last_n: 64, seed: None }
     }
 }
 
@@ -27,11 +28,9 @@ pub struct Sampler {
 
 impl Sampler {
     pub fn new(cfg: SamplerConfig) -> Self {
-        let seed = if cfg.seed == 0 {
+        let seed = cfg.seed.unwrap_or_else(|| {
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1)
-        } else {
-            cfg.seed
-        };
+        });
         Self { cfg, rng: seed }
     }
 
@@ -130,7 +129,7 @@ mod tests {
         let logits = [0.1, 2.0, 0.5, 1.9];
         let mut s = Sampler::new(SamplerConfig { temperature: 0.0, ..Default::default() });
         assert_eq!(s.sample(&logits, &[]), 1);
-        let cfg = SamplerConfig { seed: 42, min_p: 0.3, ..Default::default() };
+        let cfg = SamplerConfig { seed: Some(42), min_p: 0.3, ..Default::default() };
         let a: Vec<u32> = {
             let mut s = Sampler::new(cfg.clone());
             (0..20).map(|_| s.sample(&logits, &[])).collect()

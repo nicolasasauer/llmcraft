@@ -11,13 +11,17 @@ use async_trait::async_trait;
 use llmc_core::{ChatRequest, Event, Fact, GpuMode, Metrics, Phase, Role};
 use llmc_infer::{GenEvent, GenerateParams, Msg, SamplerConfig, Session};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 use tokio::sync::mpsc;
 
 struct Loaded {
     path: PathBuf,
-    ctx: usize,
+    /// Der angefragte Kontext. Das Modell kann weniger hergeben (dann steht
+    /// der wirkliche Wert in der Session); verglichen wird mit der Anfrage,
+    /// sonst lüde jede Folgefrage das Modell neu.
+    requested_ctx: usize,
     session: Session,
 }
 
@@ -26,22 +30,29 @@ pub struct Native {
     /// Welche Datei mit welchem Kontext geladen ist; ohne auf eine laufende
     /// Antwort warten zu müssen.
     status: Arc<Mutex<Option<(PathBuf, usize)>>>,
+    /// Beendet eine laufende Antwort (beim Herunterfahren).
+    cancel: Arc<AtomicBool>,
+}
+
+/// Sperrt den Engine-Zustand. Ist ein früherer Lauf abgestürzt, wird das
+/// Modell verworfen und frisch geladen, statt die Engine für immer zu sperren.
+fn lock_loaded(m: &Mutex<Option<Loaded>>) -> MutexGuard<'_, Option<Loaded>> {
+    m.lock().unwrap_or_else(|poisoned| {
+        let mut g = poisoned.into_inner();
+        *g = None;
+        m.clear_poison();
+        g
+    })
 }
 
 impl Native {
     pub fn new() -> Self {
-        Self { loaded: Arc::new(Mutex::new(None)), status: Arc::new(Mutex::new(None)) }
+        Self { loaded: Arc::new(Mutex::new(None)), status: Arc::new(Mutex::new(None)), cancel: Arc::new(AtomicBool::new(false)) }
     }
 
     /// Was die Engine auf diesem Rechner nutzt.
     pub fn describe() -> String {
-        #[cfg(target_arch = "x86_64")]
-        let simd = if std::arch::is_x86_feature_detected!("avx2") { "AVX2" } else { "ohne AVX2 (langsam)" };
-        #[cfg(target_arch = "aarch64")]
-        let simd = "NEON";
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-        let simd = "skalar";
-        format!("eigene Engine · CPU · {} Threads · {simd}", llmc_infer::threads())
+        format!("eigene Engine · CPU · {} Threads · Rechenkern {}", llmc_infer::threads(), llmc_infer::kernel().name())
     }
 }
 
@@ -97,25 +108,35 @@ impl Backend for Native {
         let loaded = self.loaded.clone();
         let status = self.status.clone();
         let tx2 = tx.clone();
-        let result = tokio::task::spawn_blocking(move || run(&loaded, &status, path, req, &tx2, start)).await;
+        let cancel = self.cancel.clone();
+        let status2 = status.clone();
+        let result = tokio::task::spawn_blocking(move || run(&loaded, &status, &cancel, path, req, &tx2, start)).await;
         match result {
             Ok(Ok(())) => {}
             Ok(Err(message)) => {
                 let _ = tx.send(Event::Error { message }).await;
             }
             Err(e) => {
-                let _ = tx.send(Event::Error { message: format!("Engine abgestürzt: {e}") }).await;
+                // Die Rechnung ist abgestürzt: Modell verwerfen, damit die
+                // nächste Anfrage sauber neu lädt.
+                *lock_loaded(&self.loaded) = None;
+                *status2.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                let _ = tx.send(Event::Error { message: format!("Engine abgestürzt, Modell wurde entladen: {e}") }).await;
             }
         }
     }
 
     async fn shutdown(&self) {
-        if let Ok(mut g) = self.loaded.lock() {
-            *g = None;
-        }
-        if let Ok(mut g) = self.status.lock() {
-            *g = None;
-        }
+        // Eine laufende Antwort beenden, dann erst das Modell freigeben;
+        // sonst wartete das Beenden auf das Ende der Antwort.
+        self.cancel.store(true, Ordering::SeqCst);
+        let (loaded, status, cancel) = (self.loaded.clone(), self.status.clone(), self.cancel.clone());
+        let _ = tokio::task::spawn_blocking(move || {
+            *lock_loaded(&loaded) = None;
+            *status.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            cancel.store(false, Ordering::SeqCst);
+        })
+        .await;
     }
 }
 
@@ -123,6 +144,7 @@ impl Backend for Native {
 fn run(
     loaded: &Mutex<Option<Loaded>>,
     status: &Mutex<Option<(PathBuf, usize)>>,
+    cancel: &AtomicBool,
     path: PathBuf,
     req: ChatRequest,
     tx: &mpsc::Sender<Event>,
@@ -130,10 +152,16 @@ fn run(
 ) -> Result<(), String> {
     let send = |ev: Event| tx.blocking_send(ev).is_ok();
     let ctx = req.load.context_length.unwrap_or(DEFAULT_CONTEXT) as usize;
-    let mut guard = loaded.lock().map_err(|_| "Engine-Zustand defekt (früherer Absturz)".to_string())?;
+    if ctx == 0 {
+        return Err("Kontextlänge 0 ist nicht möglich".into());
+    }
+    let mut guard = lock_loaded(loaded);
+    if cancel.load(Ordering::SeqCst) {
+        return Err("abgebrochen: LLM Craft wird beendet".into());
+    }
 
     let load_start = Instant::now();
-    let reload = !matches!(guard.as_ref(), Some(l) if l.path == path && l.ctx == ctx);
+    let reload = !matches!(guard.as_ref(), Some(l) if l.path == path && l.requested_ctx == ctx);
     if reload {
         *guard = None; // altes Modell zuerst freigeben
         *status.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -149,9 +177,14 @@ fn run(
                 format!("Kontext auf {} Tokens begrenzt (Trainingslänge des Modells)", session.context()),
             ));
         }
-        let ctx = session.context();
-        *status.lock().unwrap_or_else(|e| e.into_inner()) = Some((path.clone(), ctx));
-        *guard = Some(Loaded { path: path.clone(), ctx, session });
+        if let Some(pre) = &session.tokenizer.pre_unknown {
+            send(Event::status_note(
+                Phase::LoadingModel,
+                format!("Hinweis: Vorzerlegung {pre:?} des Tokenizers ist unbekannt und wird wie GPT-2 behandelt; Antworten können leiden"),
+            ));
+        }
+        *status.lock().unwrap_or_else(|e| e.into_inner()) = Some((path.clone(), session.context()));
+        *guard = Some(Loaded { path: path.clone(), requested_ctx: ctx, session });
     }
     let load_ms = load_start.elapsed().as_secs_f64() * 1000.0;
     let session = &mut guard.as_mut().expect("eben geladen").session;
@@ -177,24 +210,28 @@ fn run(
         sampler: SamplerConfig {
             temperature: s.temperature.unwrap_or(defaults.temperature),
             top_p: s.top_p.unwrap_or(defaults.top_p),
-            seed: s.seed.unwrap_or(0),
+            seed: s.seed,
             ..defaults
         },
         max_tokens: s.max_tokens.map(|n| n as usize),
         think: req.think,
+        stop: s.stop.clone(),
     };
 
     let gen_start = Instant::now();
     let mut first: Option<Instant> = None;
+    let alive = || !cancel.load(Ordering::SeqCst) && !tx.is_closed();
     let stats = session.chat(&msgs, &params, |ev| match ev {
-        GenEvent::PromptDone => send(Event::status(Phase::Generating)),
+        // Auch während des Prompts merken, wenn niemand mehr zuhört.
+        GenEvent::Prompt { .. } => alive(),
+        GenEvent::PromptDone => alive() && send(Event::status(Phase::Generating)),
         GenEvent::Reasoning(text) => {
             first.get_or_insert_with(Instant::now);
-            send(Event::Reasoning { text })
+            alive() && send(Event::Reasoning { text })
         }
         GenEvent::Content(text) => {
             first.get_or_insert_with(Instant::now);
-            send(Event::Delta { text })
+            alive() && send(Event::Delta { text })
         }
     })?;
 

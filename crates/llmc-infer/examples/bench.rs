@@ -12,8 +12,10 @@ fn main() {
     let tg: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(32);
     let t = Instant::now();
     let model = Model::load(Path::new(&args[1])).expect("Modell");
-    println!("geladen in {:.2} s, {} Threads", t.elapsed().as_secs_f64(), llmc_infer::threads());
-    let tokens: Vec<u32> = (0..pp as u32).map(|i| 100 + i * 7).collect();
+    println!("geladen in {:.2} s, {} Threads, Rechenkern {}", t.elapsed().as_secs_f64(), llmc_infer::threads(), llmc_infer::kernel().name());
+    // Feste Folge, auf das Vokabular des Modells begrenzt (auch für winzige Testmodelle).
+    let nv = model.cfg.n_vocab as u32;
+    let tokens: Vec<u32> = (0..pp as u32).map(|i| (100 + i * 7) % nv).collect();
     let mut cache = model.new_cache(pp + tg + 8);
     let t = Instant::now();
     let mut logits = model.forward(&tokens, &mut cache, false).unwrap();

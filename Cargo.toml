@@ -16,6 +16,7 @@ llmc-hub = { path = "crates/llmc-hub" }
 llmc-engine = { path = "crates/llmc-engine" }
 llmc-infer = { path = "crates/llmc-infer" }
 llmc-commands = { path = "crates/llmc-commands" }
+llmc-web = { path = "crates/llmc-web" }
 
 anyhow = "1"
 thiserror = "2"

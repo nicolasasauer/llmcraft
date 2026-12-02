@@ -20,14 +20,17 @@ struct Report {
     shared_dirs: Vec<String>,
     huggingface_reachable: bool,
     hf_token_set: bool,
+    research: llmc_web::ResearchHealth,
 }
 
 pub async fn run(json: bool) -> Result<i32> {
     let engine = Engine::with_defaults();
-    let (backends, hf, local) = tokio::join!(
+    let web = llmc_web::Config::from_env();
+    let (backends, hf, local, research) = tokio::join!(
         engine.health(),
         hf_reachable(),
-        tokio::task::spawn_blocking(llmc_engine::local_models)
+        tokio::task::spawn_blocking(llmc_engine::local_models),
+        llmc_web::health(&web)
     );
     let gpus = tokio::task::spawn_blocking(llmc_hw::gpus).await?;
     let memory = llmc_hw::memory();
@@ -41,6 +44,7 @@ pub async fn run(json: bool) -> Result<i32> {
         shared_dirs: paths::foreign_model_dirs().iter().map(|(_, p)| p.display().to_string()).collect(),
         huggingface_reachable: hf.is_ok(),
         hf_token_set: std::env::var("HF_TOKEN").is_ok_and(|t| !t.trim().is_empty()),
+        research,
     };
     let any_backend = report.backends.iter().any(|b| b.reachable);
     if json {
@@ -111,6 +115,27 @@ pub async fn run(json: bool) -> Result<i32> {
         ui::ok("HF_TOKEN gesetzt (für geschützte Repos)");
     } else {
         ui::hint("für geschützte Repos (z. B. Llama, Gemma) HF_TOKEN setzen");
+    }
+
+    ui::section("Recherche");
+    let r = &report.research;
+    match (&r.searxng, r.searxng_reachable.get()) {
+        // Gesetzt, aber keine gültige Adresse.
+        (None, Some(false)) => ui::warn(r.searxng_reachable.note.as_deref().unwrap_or("Adresse ungültig")),
+        (None, _) => ui::hint(&format!(
+            "Websuche aus – {} auf eine lokale SearXNG-Instanz setzen (z. B. http://localhost:8888)",
+            llmc_web::ENV_SEARXNG
+        )),
+        (Some(url), Some(true)) => ui::ok(&format!("SearXNG erreichbar: {url}")),
+        (Some(url), _) => ui::warn(&format!(
+            "SearXNG unter {url} nicht erreichbar: {}",
+            r.searxng_reachable.note.as_deref().unwrap_or("unbekannter Grund")
+        )),
+    }
+    if r.fetch_enabled {
+        ui::ok(&format!("Seitenabruf freigegeben ({})", llmc_web::ENV_FETCH));
+    } else {
+        ui::hint(&format!("Seitenabruf aus – mit {}=1 freigeben", llmc_web::ENV_FETCH));
     }
 
     if !any_backend {

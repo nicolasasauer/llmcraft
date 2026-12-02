@@ -4000,6 +4000,7 @@ dependencies = [
  "llmc-gguf",
  "llmc-hub",
  "llmc-hw",
+ "llmc-web",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -4016,6 +4017,7 @@ dependencies = [
  "llmc-engine",
  "llmc-hub",
  "llmc-hw",
+ "llmc-web",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -4100,6 +4102,18 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-util",
+]
+
+[[package]]
+name = "llmc-web"
+version = "0.1.0"
+dependencies = [
+ "llmc-core",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]

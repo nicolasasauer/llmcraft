@@ -44,7 +44,7 @@ llmcraft-cli install-shortcut
 
 | Befehl | Was er tut |
 |---|---|
-| `doctor` | prüft Backends, GPU, Speicher, Modellordner und Hugging Face; nennt, was fehlt |
+| `doctor` | prüft Backends, GPU, Speicher, Modellordner, Hugging Face und die Web-Recherche; nennt, was fehlt |
 | `models` | alle Modelle aller Backends in einer Liste (`--backend` filtert) |
 | `search <text>` | GGUF-Repos auf Hugging Face suchen |
 | `files <besitzer/repo>` | alle GGUF-Dateien eines Repos mit Hardware-Check je Quantisierung |
@@ -96,13 +96,23 @@ Noch nicht dabei: Rechnen auf der GPU. Bis dahin kann ein vorhandener `llama-ser
 | `batch` | mehrere Befehle nacheinander, Halt beim ersten Fehler |
 | `chat` | ein lokales Modell antworten lassen (Kurzform für `chat.send`) |
 
-Befehle bisher: `app.links`, `app.doctor`, `models.list`, `hub.search`, `chat.send`. Sie liegen im Crate `llmc-commands` und lassen sich auch direkt aus Rust aufrufen (typisierte Funktionen wie `llmc_commands::chat`).
+Befehle bisher: `app.links`, `app.doctor`, `models.list`, `hub.search`, `chat.send`, `web.search`, `web.fetch`. Sie liegen im Crate `llmc-commands` und lassen sich auch direkt aus Rust aufrufen (typisierte Funktionen wie `llmc_commands::chat`).
 
 Einbinden, z. B. in Claude Code:
 
 ```powershell
 claude mcp add llmcraft -- C:\Pfad\zu\llmcraft-mcp.exe
 ```
+
+## Web-Recherche
+
+Websuche und Seitenabruf (Crate `llmc-web`) sind standardmäßig aus. Die Befehle `web.search` und `web.fetch` lehnen dann mit Grund ab.
+
+* **Suche** (`web.search`): über eine lokale [SearXNG](https://docs.searxng.org/)-Instanz, deren Adresse in `LLMCRAFT_SEARXNG` steht. LLM Craft nutzt deren JSON-API; in der `settings.yml` von SearXNG muss dafür `json` unter `search.formats` stehen. Zurück kommen Titel, URL und Ausschnitt, höchstens 20 Treffer (Vorgabe 5).
+* **Seitenabruf** (`web.fetch`): nur mit `LLMCRAFT_WEB_FETCH=1`. Erlaubt sind `http` und `https`. Den Namen löst LLM Craft selbst auf und prüft **jede** aufgelöste IP. Verbunden wird dann genau mit diesen Adressen, SNI und `Host` bleiben der Name. So greift kein DNS-Rebinding zwischen Prüfung und Verbindung. Umleitungen folgt der Abruf selbst, höchstens 5, und prüft jedes Ziel neu. Gelesen werden höchstens 2 MB in höchstens 20 Sekunden. HTML wird zu schlichtem Text, ohne Skripte und Stile. Ein System-Proxy wird nicht benutzt.
+* **Gesperrt** sind Loopback, private Netze (RFC 1918), Link-Local, Cloud-Metadaten (`169.254.169.254`, `fd00:ec2::254`), `100.64.0.0/10` (CGNAT/Tailscale), Multicast, unspezifizierte, reservierte und Dokumentationsadressen, IPv6-ULA, IPv6-Link-Local sowie IPv6-Adressen, die eine gesperrte IPv4-Adresse einbetten (gemappt, NAT64, 6to4).
+
+`doctor` zeigt im Abschnitt „Recherche“, ob SearXNG gesetzt und erreichbar ist und ob der Seitenabruf freigegeben ist. Die Freigabe jedes einzelnen Aufrufs durch den Nutzer kommt mit der Agent-Schleife.
 
 ## Backends
 
@@ -142,6 +152,8 @@ Hinweis für Windows: Ein geladenes Modell ist als Datei gesperrt und lässt sic
 | `LLMCRAFT_NO_SIMD` | gesetzt: eigene Engine ohne AVX2-/NEON-Kern (zur Fehlersuche) |
 | `RAYON_NUM_THREADS` | Rechen-Threads der eigenen Engine (Vorgabe: alle Kerne) |
 | `HF_TOKEN` | Token für geschützte Hugging-Face-Repos |
+| `LLMCRAFT_SEARXNG` | Adresse einer lokalen SearXNG-Instanz für `web.search`, z. B. `http://localhost:8888` (ohne: Websuche aus) |
+| `LLMCRAFT_WEB_FETCH` | `1`: Seitenabruf `web.fetch` freigeben (Vorgabe: aus) |
 | `OLLAMA_HOST`, `LMSTUDIO_URL` | Adressen der Fremd-Backends |
 | `NO_COLOR` | Farben abschalten |
 
@@ -156,6 +168,7 @@ Hinweis für Windows: Ein geladenes Modell ist als Datei gesperrt und lässt sic
 | `llmc-infer` | die eigene Inferenz-Engine: GGUF laden, Tokenizer, Chat-Vorlagen, Transformer, Sampling |
 | `llmc-engine` | Backends `llmcraft` (eigene Engine), optional `llamacpp`, `ollama`, `lmstudio` hinter einem Trait, Herzschlag bei Stille |
 | `llmc-commands` | Befehlsregister: jede Aktion ist ein Befehl (typisiert und als JSON) |
+| `llmc-web` | Web-Recherche: Suche über SearXNG, abgesicherter Seitenabruf mit IP-Prüfung |
 | `llmc-mcp` | `llmcraft-mcp`, MCP-Server über stdio |
 | `llmc-cli` | `llmcraft-cli` |
 | `llmc-app` | `llmcraft`, die Desktop-App auf dem Craft-Framework |

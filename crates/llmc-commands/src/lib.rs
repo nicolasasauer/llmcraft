@@ -20,12 +20,14 @@ mod hub;
 mod links;
 mod models;
 pub mod schema;
+mod web;
 
 pub use chat::{chat, ChatArgs, ChatResult};
 pub use doctor::{doctor, DoctorArgs, DoctorReport};
 pub use hub::{search, SearchArgs};
 pub use links::{links, Links, LinksArgs};
 pub use models::{models, ModelsArgs};
+pub use web::{web_fetch, web_fetch_with, web_search, web_search_with, WebFetchArgs, WebSearchArgs};
 pub use tokio_util::sync::CancellationToken;
 
 use async_trait::async_trait;
@@ -237,6 +239,8 @@ impl Registry {
         r.add(Box::new(models::Cmd));
         r.add(Box::new(hub::SearchCmd));
         r.add(Box::new(chat::Cmd));
+        r.add(Box::new(web::SearchCmd));
+        r.add(Box::new(web::FetchCmd));
         r
     }
 

@@ -1,7 +1,7 @@
 //! Rechenoperationen: Matrixprodukt (parallel, mit AVX2 wo vorhanden),
 //! Normierung, Rotation (RoPE), Aktivierungen.
 
-use crate::quant::{decode_row, dot_f32, dot_scaled, dequantize_row, Acts, GgmlType};
+use crate::quant::{decode_row, dequantize_row, dot_f32, dot_scaled, kernel, Acts, GgmlType, Kernel};
 use rayon::prelude::*;
 use std::cell::RefCell;
 
@@ -52,35 +52,37 @@ pub fn matmul(w: &QMatrix, x: &Acts, out: &mut [f32]) {
     let chunk = (w.rows / (threads * 4)).clamp(1, 64);
     let ptr = SendPtr(out.as_mut_ptr());
     let n_chunks = w.rows.div_ceil(chunk);
-    (0..n_chunks).into_par_iter().for_each(|c| {
-        let r0 = c * chunk;
-        let r1 = (r0 + chunk).min(w.rows);
-        SCRATCH.with(|s| rows_dispatch(w, x, r0, r1, ptr, &mut s.borrow_mut()));
+    // Immer im Pool der Engine (kostet nichts, wenn der Aufrufer schon darin läuft).
+    crate::pool().install(|| {
+        (0..n_chunks).into_par_iter().for_each(|c| {
+            let r0 = c * chunk;
+            let r1 = (r0 + chunk).min(w.rows);
+            SCRATCH.with(|s| rows_dispatch(w, x, r0, r1, ptr, &mut s.borrow_mut()));
+        });
     });
 }
 
 fn rows_dispatch(w: &QMatrix, x: &Acts, r0: usize, r1: usize, out: SendPtr, s: &mut Scratch) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if has_avx2() {
-            // SAFETY: AVX2 und FMA sind zur Laufzeit geprüft.
-            unsafe { rows_avx2(w, x, r0, r1, out, s) };
-            return;
-        }
+    match kernel() {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `kernel()` meldet AVX2 nur, wenn die CPU AVX2 und FMA kann.
+        Kernel::Avx2 => unsafe { rows_avx2(w, x, r0, r1, out, s) },
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: `kernel()` meldet NEON nur, wenn die CPU es kann.
+        Kernel::Neon => unsafe { rows_neon(w, x, r0, r1, out, s) },
+        _ => rows_body(w, x, r0, r1, out, s),
     }
-    rows_body(w, x, r0, r1, out, s);
-}
-
-#[cfg(target_arch = "x86_64")]
-pub(crate) fn has_avx2() -> bool {
-    use std::sync::OnceLock;
-    static HAS: OnceLock<bool> = OnceLock::new();
-    *HAS.get_or_init(|| is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma"))
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn rows_avx2(w: &QMatrix, x: &Acts, r0: usize, r1: usize, out: SendPtr, s: &mut Scratch) {
+    rows_body(w, x, r0, r1, out, s);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn rows_neon(w: &QMatrix, x: &Acts, r0: usize, r1: usize, out: SendPtr, s: &mut Scratch) {
     rows_body(w, x, r0, r1, out, s);
 }
 

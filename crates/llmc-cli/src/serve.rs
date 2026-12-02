@@ -5,9 +5,15 @@
 //!
 //! * Standardmäßig nur `127.0.0.1`. Wer auf einer anderen Adresse lauscht,
 //!   muss ein Token setzen (`--token` oder `LLMCRAFT_API_TOKEN`).
-//! * Nicht unterstützte Parameter werden mit `400` und Grund abgelehnt
-//!   (z. B. `n > 1`), unbekannte Zusatzfelder toleriert.
+//! * Auf localhost muss der `Host`-Kopf zu localhost passen. Das wehrt
+//!   DNS-Rebinding ab: Eine fremde Webseite kann den Browser sonst dazu
+//!   bringen, den lokalen Server anzusprechen und die Antworten zu lesen.
+//! * Parameter, die das Ergebnis ändern würden und nicht unterstützt sind,
+//!   werden mit `400` und Grund abgelehnt (`n > 1`, `tools`, `logprobs`,
+//!   `response_format` außer Text). `stop` wird unterstützt. Reine
+//!   Feineinstellungen und unbekannte Zusatzfelder werden toleriert.
 //! * Denkschritte kommen getrennt als `reasoning_content`.
+//! * Trennt der Client die Verbindung, endet die Rechnung (mit und ohne Stream).
 
 use crate::ui;
 use anyhow::{bail, Context, Result};
@@ -44,6 +50,33 @@ struct State {
     engine: Engine,
     token: Option<String>,
     ctx: Option<u32>,
+    /// Lauscht nur auf localhost: dann muss der `Host`-Kopf dazu passen.
+    loopback: bool,
+}
+
+/// Höchstens so viele Stopptexte je Anfrage.
+const MAX_STOP: usize = 16;
+
+/// Vergleicht zwei Tokens, ohne über die Laufzeit zu verraten, wie viele
+/// Zeichen am Anfang stimmen.
+fn same_token(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let mut diff = a.len() ^ b.len();
+    for i in 0..a.len().max(b.len()) {
+        diff |= (a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0)) as usize;
+    }
+    diff == 0
+}
+
+/// Gehört dieser `Host`-Kopf zu localhost? (Name oder Adresse, Port egal.)
+fn is_local_host(host: &str) -> bool {
+    let host = host.trim();
+    let name = match host.strip_prefix('[') {
+        // IPv6 in Klammern, evtl. mit Port dahinter
+        Some(rest) => rest.split(']').next().unwrap_or(""),
+        None => host.rsplit_once(':').map_or(host, |(h, port)| if port.bytes().all(|b| b.is_ascii_digit()) { h } else { host }),
+    };
+    name.eq_ignore_ascii_case("localhost") || name.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 pub async fn run(args: ServeArgs, json_out: bool) -> Result<i32> {
@@ -52,7 +85,12 @@ pub async fn run(args: ServeArgs, json_out: bool) -> Result<i32> {
     }
     let addr = SocketAddr::new(args.host, args.port);
     let listener = TcpListener::bind(addr).await.with_context(|| format!("{addr} ist belegt oder nicht erlaubt"))?;
-    let state = Arc::new(State { engine: Engine::with_defaults(), token: args.token.clone(), ctx: args.ctx });
+    let state = Arc::new(State {
+        engine: Engine::with_defaults(),
+        token: args.token.clone().filter(|t| !t.trim().is_empty()),
+        ctx: args.ctx,
+        loopback: args.host.is_loopback(),
+    });
     if json_out {
         println!("{}", json!({"listening": format!("http://{addr}/v1")}));
     } else {
@@ -125,6 +163,13 @@ async fn read_request(s: &mut TcpStream) -> Result<Option<Request>> {
         bail!("Anfrage zu groß");
     }
     let mut body = buf[head_end + 4..].to_vec();
+    // Manche Clients (curl bei größeren Anfragen) warten auf diese Zusage, bevor sie den Rumpf senden.
+    let expects_continue =
+        headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("expect") && v.eq_ignore_ascii_case("100-continue"));
+    if expects_continue && body.len() < len {
+        s.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
+        s.flush().await?;
+    }
     while body.len() < len {
         let n = s.read(&mut tmp).await?;
         if n == 0 {
@@ -142,6 +187,7 @@ async fn respond(s: &mut TcpStream, status: u16, body: &Value) -> Result<()> {
         200 => "OK",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         _ => "Internal Server Error",
@@ -162,8 +208,11 @@ fn error(message: impl Into<String>, kind: &str) -> Value {
 
 async fn handle(mut s: TcpStream, state: Arc<State>) -> Result<()> {
     let Some(req) = read_request(&mut s).await? else { return Ok(()) };
+    if state.loopback && req.header("host").is_some_and(|h| !is_local_host(h)) {
+        return respond(&mut s, 403, &error("Host-Kopf passt nicht zu localhost", "invalid_request_error")).await;
+    }
     if let Some(tok) = &state.token {
-        let ok = req.header("authorization").and_then(|v| v.strip_prefix("Bearer ")).is_some_and(|v| v.trim() == tok);
+        let ok = req.header("authorization").and_then(|v| v.strip_prefix("Bearer ")).is_some_and(|v| same_token(v.trim(), tok));
         if !ok {
             return respond(&mut s, 401, &error("Token fehlt oder ist falsch", "authentication_error")).await;
         }
@@ -199,6 +248,23 @@ fn parse_chat(body: &[u8], ctx: Option<u32>) -> Result<(String, ChatRequest, boo
     if v.get("logprobs").and_then(Value::as_bool) == Some(true) {
         return Err("logprobs werden noch nicht unterstützt".into());
     }
+    match v["response_format"]["type"].as_str() {
+        None | Some("text") => {}
+        Some(other) => return Err(format!("response_format {other:?} wird noch nicht unterstützt")),
+    }
+    let stop: Vec<String> = match &v["stop"] {
+        Value::Null => Vec::new(),
+        Value::String(s) => vec![s.clone()],
+        Value::Array(a) => a
+            .iter()
+            .map(|x| x.as_str().map(str::to_string).ok_or("stop muss Text oder eine Liste von Texten sein"))
+            .collect::<Result<_, _>>()?,
+        _ => return Err("stop muss Text oder eine Liste von Texten sein".into()),
+    };
+    if stop.len() > MAX_STOP {
+        return Err(format!("höchstens {MAX_STOP} Stopptexte"));
+    }
+    let stop: Vec<String> = stop.into_iter().filter(|s| !s.is_empty()).collect();
     let msgs = v["messages"].as_array().ok_or("messages fehlt")?;
     let mut messages = Vec::new();
     for m in msgs {
@@ -239,7 +305,7 @@ fn parse_chat(body: &[u8], ctx: Option<u32>) -> Result<(String, ChatRequest, boo
     let req = ChatRequest {
         model: String::new(),
         messages,
-        sampling: Sampling { temperature: f("temperature"), top_p: f("top_p"), max_tokens, seed: v["seed"].as_u64() },
+        sampling: Sampling { temperature: f("temperature"), top_p: f("top_p"), max_tokens, seed: v["seed"].as_u64(), stop },
         load: LoadOptions { context_length: ctx, ..Default::default() },
         think,
     };
@@ -317,7 +383,23 @@ async fn chat(s: &mut TcpStream, state: &State, body: &[u8]) -> Result<()> {
 
     let mut content = String::new();
     let mut reasoning = String::new();
-    while let Some(ev) = events.next().await {
+    // Nebenher auf die Verbindung achten: Legt der Client auf, endet hier
+    // der Ereignisstrom und damit die Rechnung.
+    let mut probe = [0u8; 1];
+    let mut watch = true;
+    loop {
+        let ev = tokio::select! {
+            ev = events.next() => ev,
+            r = s.read(&mut probe), if watch => {
+                match r {
+                    Ok(0) | Err(_) => return Ok(()),
+                    // Weitere Daten des Clients: nicht mehr lauschen, weiterrechnen.
+                    Ok(_) => watch = false,
+                }
+                continue;
+            }
+        };
+        let Some(ev) = ev else { break };
         match ev {
             Event::Delta { text } => content.push_str(&text),
             Event::Reasoning { text } => reasoning.push_str(&text),
@@ -352,7 +434,36 @@ async fn sse(s: &mut TcpStream, v: &Value) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_chat;
+    use super::{is_local_host, parse_chat, same_token};
+
+    #[test]
+    fn host_header_must_be_local() {
+        for ok in ["localhost", "localhost:11500", "LOCALHOST:1", "127.0.0.1", "127.0.0.1:11500", "[::1]", "[::1]:11500", "127.1.2.3:80"] {
+            assert!(is_local_host(ok), "{ok}");
+        }
+        for bad in ["evil.example", "evil.example:11500", "localhost.evil.example", "192.168.1.5:11500", "", "[2001:db8::1]:80"] {
+            assert!(!is_local_host(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn token_comparison() {
+        assert!(same_token("geheim", "geheim"));
+        assert!(!same_token("geheim", "geheim2"));
+        assert!(!same_token("", "geheim"));
+        assert!(!same_token("Geheim", "geheim"));
+    }
+
+    #[test]
+    fn stop_and_response_format() {
+        let base = |extra: &str| format!(r#"{{"model":"m","messages":[]{extra}}}"#);
+        let (_, r, _, _) = parse_chat(base(r#","stop":"\nUser:""#).as_bytes(), None).unwrap();
+        assert_eq!(r.sampling.stop, vec!["\nUser:".to_string()]);
+        let (_, r, _, _) = parse_chat(base(r#","stop":["a","","b"],"response_format":{"type":"text"}"#).as_bytes(), None).unwrap();
+        assert_eq!(r.sampling.stop, vec!["a".to_string(), "b".to_string()]);
+        assert!(parse_chat(base(r#","stop":[1]"#).as_bytes(), None).is_err());
+        assert!(parse_chat(base(r#","response_format":{"type":"json_object"}"#).as_bytes(), None).unwrap_err().contains("json_object"));
+    }
 
     #[test]
     fn rejects_unsupported_and_tolerates_unknown() {

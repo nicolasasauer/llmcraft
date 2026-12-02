@@ -23,11 +23,17 @@ pub struct GenerateParams {
     pub max_tokens: Option<usize>,
     /// `Some(false)` schaltet das Denken ab, wo die Vorlage es erlaubt.
     pub think: Option<bool>,
+    /// Texte, bei denen die Antwort endet (der Text selbst wird nicht ausgegeben).
+    /// Gilt für die Antwort, nicht für Denkschritte.
+    pub stop: Vec<String>,
 }
 
 /// Was während der Antwort passiert.
 #[derive(Debug, Clone, PartialEq)]
 pub enum GenEvent {
+    /// Fortschritt beim Einlesen des Prompts (Tokens im Cache von insgesamt).
+    /// Auch hier beendet `false` die Arbeit.
+    Prompt { done: usize, total: usize },
     /// Prompt ist eingelesen, das erste Token folgt.
     PromptDone,
     Reasoning(String),
@@ -134,31 +140,45 @@ impl Session {
         self.cached.truncate(reuse);
 
         let t0 = Instant::now();
-        let logits = self.model.forward(&prompt[reuse..], &mut self.cache, false);
-        let mut logits = match logits {
-            Ok(l) => l,
-            Err(e) => {
+        let cancelled = |prompt_ms: f64| Stats {
+            prompt_tokens: prompt.len(),
+            reused_tokens: reuse,
+            completion_tokens: 0,
+            prompt_ms,
+            generate_ms: 0.0,
+            stop: StopReason::Cancelled,
+        };
+        // Stückweise einlesen: Nach jedem Stück stimmt der Cache, und der
+        // Empfänger kann abbrechen, statt einen langen Prompt abzuwarten.
+        let todo = &prompt[reuse..];
+        let last_start = (todo.len() - 1) / PROMPT_STEP * PROMPT_STEP;
+        let mut logits = Vec::new();
+        for (ci, chunk) in todo.chunks(PROMPT_STEP).enumerate() {
+            let last = ci * PROMPT_STEP == last_start;
+            let res = if last {
+                self.model.forward(chunk, &mut self.cache, false).map(|l| logits = l)
+            } else {
+                self.model.feed(chunk, &mut self.cache)
+            };
+            if let Err(e) = res {
                 // Der Cache ist in unbekanntem Zustand: lieber leeren.
                 self.cache.truncate(0, &self.model.cfg);
                 self.cached.clear();
                 return Err(e);
             }
-        };
-        self.cached.extend_from_slice(&prompt[reuse..]);
+            self.cached.extend_from_slice(chunk);
+            if !last && !on(GenEvent::Prompt { done: self.cached.len(), total: prompt.len() }) {
+                return Ok(cancelled(t0.elapsed().as_secs_f64() * 1000.0));
+            }
+        }
         let prompt_ms = t0.elapsed().as_secs_f64() * 1000.0;
         if !on(GenEvent::PromptDone) {
-            return Ok(Stats {
-                prompt_tokens: prompt.len(),
-                reused_tokens: reuse,
-                completion_tokens: 0,
-                prompt_ms,
-                generate_ms: 0.0,
-                stop: StopReason::Cancelled,
-            });
+            return Ok(cancelled(prompt_ms));
         }
 
         let mut sampler = Sampler::new(params.sampler.clone());
         let mut text = TextStream::new(in_thinking);
+        let mut stops = StopFilter::new(&params.stop);
         let mut history: Vec<u32> = prompt.to_vec();
         let max = params.max_tokens.unwrap_or(usize::MAX);
         let t1 = Instant::now();
@@ -172,14 +192,22 @@ impl Session {
             history.push(tok);
             if !self.tokenizer.is_control(tok) {
                 for ev in text.push(&self.tokenizer.token_bytes(tok)) {
-                    if !on(ev) {
-                        return Ok(self.stats(prompt.len(), reuse, produced, prompt_ms, t1, StopReason::Cancelled));
+                    let (ev, hit) = stops.filter(ev);
+                    if let Some(ev) = ev {
+                        if !on(ev) {
+                            return Ok(self.stats(prompt.len(), reuse, produced, prompt_ms, t1, StopReason::Cancelled));
+                        }
+                    }
+                    if hit {
+                        return Ok(self.stats(prompt.len(), reuse, produced, prompt_ms, t1, StopReason::Stop));
                     }
                 }
             }
             if produced >= max {
                 break StopReason::Length;
             }
+            // Das eben gewählte Token zählt mit: Prompt und Antwort zusammen
+            // füllen den Kontext höchstens genau aus.
             if self.cache.len + 1 >= self.cache.capacity {
                 break StopReason::ContextFull;
             }
@@ -187,7 +215,16 @@ impl Session {
             self.cached.push(tok);
         };
         for ev in text.finish() {
-            on(ev);
+            let (ev, hit) = stops.filter(ev);
+            if let Some(ev) = ev {
+                on(ev);
+            }
+            if hit {
+                return Ok(self.stats(prompt.len(), reuse, produced, prompt_ms, t1, StopReason::Stop));
+            }
+        }
+        if let Some(rest) = stops.finish() {
+            on(GenEvent::Content(rest));
         }
         Ok(self.stats(prompt.len(), reuse, produced, prompt_ms, t1, stop))
     }
@@ -201,6 +238,45 @@ impl Session {
             generate_ms: t1.elapsed().as_secs_f64() * 1000.0,
             stop,
         }
+    }
+}
+
+/// Tokens pro Schritt beim Einlesen des Prompts (zwischen zwei Schritten kann abgebrochen werden).
+const PROMPT_STEP: usize = 32;
+
+/// Hält Antworttext zurück, solange er der Anfang eines Stopptextes sein
+/// könnte, und meldet, wenn einer vollständig da ist.
+struct StopFilter {
+    stops: Vec<String>,
+    held: String,
+}
+
+impl StopFilter {
+    fn new(stops: &[String]) -> Self {
+        Self { stops: stops.iter().filter(|s| !s.is_empty()).cloned().collect(), held: String::new() }
+    }
+
+    /// Gibt das (evtl. gekürzte) Ereignis zurück und ob ein Stopptext erreicht ist.
+    fn filter(&mut self, ev: GenEvent) -> (Option<GenEvent>, bool) {
+        let text = match ev {
+            GenEvent::Content(t) if !self.stops.is_empty() => t,
+            other => return (Some(other), false),
+        };
+        self.held.push_str(&text);
+        if let Some(at) = self.stops.iter().filter_map(|s| self.held.find(s.as_str())).min() {
+            self.held.truncate(at);
+            let out = std::mem::take(&mut self.held);
+            return ((!out.is_empty()).then_some(GenEvent::Content(out)), true);
+        }
+        let keep = self.stops.iter().map(|s| partial_suffix(&self.held, s)).max().unwrap_or(0);
+        let cut = self.held.len() - keep;
+        let out: String = self.held.drain(..cut).collect();
+        ((!out.is_empty()).then_some(GenEvent::Content(out)), false)
+    }
+
+    /// Was am Ende noch zurückgehalten war.
+    fn finish(&mut self) -> Option<String> {
+        (!self.held.is_empty()).then(|| std::mem::take(&mut self.held))
     }
 }
 
@@ -335,6 +411,38 @@ mod tests {
         assert_eq!(run(&["<th", "ink>\nHmm", " ok</th", "ink>\n\nAntwort"], false), ("\nHmm ok".into(), "Antwort".into()));
         assert_eq!(run(&["Denke", "</think>", "Ja"], true), ("Denke".into(), "Ja".into()));
         assert_eq!(run(&[" Hallo <think> x"], false), ("".into(), "Hallo <think> x".into()));
+    }
+
+    #[test]
+    fn stop_texts_end_the_answer() {
+        let mut f = StopFilter::new(&["\nUser:".to_string(), "ENDE".to_string()]);
+        let mut out = String::new();
+        let mut hit = false;
+        for piece in ["Hallo", " Welt\nUs", "er", ": noch mehr"] {
+            let (ev, h) = f.filter(GenEvent::Content(piece.into()));
+            if let Some(GenEvent::Content(t)) = ev {
+                out.push_str(&t);
+            }
+            hit = h;
+            if h {
+                break;
+            }
+        }
+        assert!(hit);
+        assert_eq!(out, "Hallo Welt");
+
+        // Ein angefangener Stopptext, der keiner wird, geht nicht verloren.
+        let mut f = StopFilter::new(&["ENDE".to_string()]);
+        let (a, _) = f.filter(GenEvent::Content("Das EN".into()));
+        assert_eq!(a, Some(GenEvent::Content("Das ".into())));
+        let (b, hit) = f.filter(GenEvent::Content("TE!".into()));
+        assert_eq!((b, hit), (Some(GenEvent::Content("ENTE!".into())), false));
+        // Am Ende kommt auch ein zurückgehaltener Rest noch heraus.
+        let (c, _) = f.filter(GenEvent::Content(" EN".into()));
+        assert_eq!(c, Some(GenEvent::Content(" ".into())));
+        assert_eq!(f.finish(), Some("EN".to_string()));
+        // Denkschritte bleiben unberührt.
+        assert_eq!(f.filter(GenEvent::Reasoning("ENDE".into())), (Some(GenEvent::Reasoning("ENDE".into())), false));
     }
 
     #[test]

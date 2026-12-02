@@ -67,14 +67,20 @@ Die Crate `llmc-infer` ist in reinem Rust geschrieben und läuft im selben Proze
 - **GGUF direkt:** speicherabgebildet geladen (auch geteilte Dateien), ohne Kopie und ohne Umwandlung.
 - **Quantisierungen:** F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, also alle gängigen Dateien von Q2_K bis Q8_0. IQ-Formate fehlen noch.
 - **Architekturen:** Llama (auch Mistral, SmolLM 1/2 …), Qwen 2/2.5/3, Phi-3, Gemma 1/2/3. Mixture-of-Experts noch nicht.
-- **Tokenizer:** Byte-BPE (Qwen, Llama 3, GPT-2) und SentencePiece (Llama 2, Mistral, Gemma, Phi-3) aus den GGUF-Metadaten. Nutzertext kann keine Steuertokens einschleusen.
+- **Prüfung beim Laden:** Jede Tensorform wird gegen die Metadaten geprüft. Eine defekte oder unpassende Datei scheitert mit einer Meldung, nicht mitten in der Rechnung. Stürzt eine Rechnung doch ab, wird das Modell entladen und die nächste Anfrage lädt es frisch.
+- **Tokenizer:** Byte-BPE (Qwen, Llama 3, SmolLM, Mistral Nemo/Tekken, GPT-2) und SentencePiece (Llama 2, Mistral, Gemma, Phi-3) aus den GGUF-Metadaten. Nutzertext kann keine Steuertokens einschleusen. Kennt die Engine die Vorzerlegung eines Modells nicht, sagt sie das beim Laden, statt stillschweigend abzuweichen.
 - **Chat-Vorlagen:** ChatML, Llama 3, Gemma, Phi-3/4, Mistral (drei Varianten), Llama 2, DeepSeek R1, Granite. Erkannt wird an der Vorlage in der Datei, der Prompt wird selbst gebaut.
 - **Denkschritte:** `<think>…</think>` wird getrennt gestreamt. Bei Qwen 3 lässt sich das Denken abschalten.
-- **Sampling:** Temperatur, top-k, top-p, min-p, Wiederholungsstrafe, Seed.
+- **Sampling:** Temperatur, top-k, top-p, min-p, Wiederholungsstrafe, Seed, Stopptexte.
 - **KV-Cache-Wiederverwendung:** Bei Folgefragen wird nur der neue Teil des Verlaufs gerechnet.
-- **Rechnen:** auf der CPU, parallel über alle Kerne, mit handgeschriebenem AVX2-Kern (x86) und NEON durch den Compiler (ARM). Gewichte bleiben quantisiert, die Aktivierungen werden blockweise auf int8 gebracht.
+- **Abbrechen:** Hört niemand mehr zu (Client getrennt, App geschlossen), endet die Rechnung, auch schon während des Prompts.
+- **Rechnen:** auf der CPU, parallel über die physischen Kerne (auf Apple Silicon die Leistungskerne), mit handgeschriebenen Kernen für AVX2 (x86-64) und NEON (ARM64). Ein SIMD-Kern wird nur genutzt, wenn er beim Start denselben Wert liefert wie der einfache Code; sonst rechnet die Engine portabel weiter. Gewichte bleiben quantisiert, die Aktivierungen werden blockweise auf int8 gebracht.
 
-Geprüft gegen llama.cpp: Der Tokenizer liefert bei allen Testdaten von llama.cpp dasselbe Ergebnis (Qwen 2, Qwen 3.5, Llama 3, Llama 2, Phi-3, GPT-2). Die Logits stimmen für alle sieben Architekturen überein, und bei allen Quantisierungen liegt die Engine gegenüber den exakt entpackten Gewichten mindestens so nah wie llama.cpp. Die Werkzeuge dafür liegen unter `crates/llmc-infer/examples/`.
+Geprüft gegen llama.cpp: Der Tokenizer liefert bei allen Testdaten von llama.cpp dasselbe Ergebnis (Qwen 2, Qwen 3.5, Llama 3, Llama 2, Phi-3, GPT-2, dazu SmolLM und Tekken mit eigenen Grenzfällen). Die Logits stimmen für alle sieben Architekturen überein, und bei allen Quantisierungen liegt die Engine gegenüber den exakt entpackten Gewichten mindestens so nah wie llama.cpp.
+
+Diese Vergleiche laufen als Tests mit (`cargo test -p llmc-infer`): Winzige Modelle aller Architekturen werden im Test erzeugt und gegen Referenz-Logits aus llama.cpp gerechnet, jeder Quantisierungstyp gegen Zeilen, die llama.cpp quantisiert und gguf-py entpackt hat. Die Referenzdaten liegen unter `crates/llmc-infer/tests/data` und lassen sich mit `tests/tools/make_reference.py` erneuern. Werkzeuge für echte Modelle (Logits vergleichen, Tempo messen) liegen unter `crates/llmc-infer/examples/`. Die CI baut und testet auf Linux (x86-64 und ARM64), macOS (Apple Silicon) und Windows.
+
+**Tempo:** Die Engine ist auf Korrektheit und Übertragbarkeit gebaut, nicht auf Höchsttempo. llama.cpp ist auf derselben CPU derzeit um ein Mehrfaches schneller (gemessen auf einem AVX-512-Rechner mit einem kleinen Testmodell: etwa 4- bis 8-mal). Wer das Tempo braucht, nimmt bis auf Weiteres `llama-server` als optionales Backend. `cargo run -p llmc-infer --release --example bench -- modell.gguf` misst es auf dem eigenen Rechner.
 
 Noch nicht dabei: Rechnen auf der GPU. Bis dahin kann ein vorhandener `llama-server` als optionales Backend die GPU übernehmen.
 
@@ -98,7 +104,11 @@ llmcraft-cli serve                       # http://127.0.0.1:11500/v1
 llmcraft-cli serve --host 0.0.0.0 --token geheim   # im Heimnetz, nur mit Token
 ```
 
-OpenAI-kompatibel: `GET /v1/models`, `POST /v1/chat/completions` mit und ohne Streaming. Denkschritte kommen getrennt als `reasoning_content`, `stream_options.include_usage` liefert die Tokenzahlen. Nicht unterstützte Parameter (`n > 1`, `tools`, `logprobs`, Bilder) werden mit `400` und Grund abgelehnt, unbekannte Zusatzfelder toleriert.
+OpenAI-kompatibel: `GET /v1/models`, `POST /v1/chat/completions` mit und ohne Streaming. Denkschritte kommen getrennt als `reasoning_content`, `stream_options.include_usage` liefert die Tokenzahlen. `stop` wird unterstützt. Nicht unterstützte Parameter, die das Ergebnis ändern würden (`n > 1`, `tools`, `logprobs`, `response_format` außer Text, Bilder), werden mit `400` und Grund abgelehnt, unbekannte Zusatzfelder toleriert.
+
+Auf localhost muss der `Host`-Kopf der Anfrage zu localhost passen; das schützt vor Webseiten, die den Browser per DNS-Rebinding auf den lokalen Server lenken. Trennt ein Client die Verbindung, endet die Rechnung.
+
+Hinweis für Windows: Ein geladenes Modell ist als Datei gesperrt und lässt sich erst nach dem Entladen (Programm beenden oder anderes Modell laden) löschen oder überschreiben.
 
 ## Umgebungsvariablen
 
@@ -108,6 +118,8 @@ OpenAI-kompatibel: `GET /v1/models`, `POST /v1/chat/completions` mit und ohne St
 | `LLMCRAFT_MODELS` | Modellordner (Vorgabe: `<home>\models`) |
 | `LLMCRAFT_LLAMA_SERVER` | Pfad zu `llama-server` (optional) |
 | `LLMCRAFT_API_TOKEN` | Token für `serve` |
+| `LLMCRAFT_THREADS` | Rechen-Threads der eigenen Engine (Vorgabe: physische Kerne, auf Apple Silicon die Leistungskerne) |
+| `LLMCRAFT_NO_SIMD` | gesetzt: eigene Engine ohne AVX2-/NEON-Kern (zur Fehlersuche) |
 | `RAYON_NUM_THREADS` | Rechen-Threads der eigenen Engine (Vorgabe: alle Kerne) |
 | `HF_TOKEN` | Token für geschützte Hugging-Face-Repos |
 | `OLLAMA_HOST`, `LMSTUDIO_URL` | Adressen der Fremd-Backends |

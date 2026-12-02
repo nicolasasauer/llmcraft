@@ -32,6 +32,10 @@ pub enum Pre {
     Qwen2,
     /// Qwen 3.5: wie Qwen 2, Markierungszeichen gehören zum Wort.
     Qwen35,
+    /// Mistral Nemo/Small (Tekken): Wörter brechen an Großbuchstaben, jede Ziffer einzeln.
+    Tekken,
+    /// Wie GPT-2, aber jede Ziffer einzeln (SmolLM, Command-R, StarCoder, CodeShell …).
+    Gpt2Digits,
     /// GPT-2 und alles Unbekannte.
     Gpt2,
 }
@@ -46,6 +50,10 @@ pub struct Segment<'a> {
 pub struct Tokenizer {
     pub kind: Kind,
     pub pre: Pre,
+    /// Name einer Vorzerlegung, die die Engine nicht kennt und deshalb wie
+    /// GPT-2 behandelt. Die Tokens können dann leicht von denen des Trainings
+    /// abweichen; wer das Modell lädt, sollte das melden.
+    pub pre_unknown: Option<String>,
     tokens: Vec<String>,
     types: Vec<u8>,
     scores: Vec<f32>,
@@ -95,9 +103,16 @@ impl Tokenizer {
             "llama3" | "llama-v3" | "llama-bpe" | "falcon3" | "lfm2" | "smaug-bpe" => Pre::Llama3,
             "qwen2" | "deepseek-r1-qwen" | "stablelm2" | "hunyuan" => Pre::Qwen2,
             "qwen35" => Pre::Qwen35,
+            "tekken" | "pixtral" => Pre::Tekken,
+            "smollm" | "starcoder" | "refact" | "command-r" | "codeshell" | "exaone" | "minerva-7b" | "mellum2" => {
+                Pre::Gpt2Digits
+            }
             _ => Pre::Gpt2,
         };
-        let ignore_merges = matches!(pre_name, "llama3" | "llama-v3" | "llama-bpe" | "falcon3" | "lfm2");
+        const GPT2_NAMES: [&str; 9] = ["default", "gpt-2", "gpt2", "phi-2", "jina-es", "jina-de", "mpt", "olmo", "jais"];
+        let pre_unknown =
+            (kind == Kind::Bpe && pre == Pre::Gpt2 && !GPT2_NAMES.contains(&pre_name)).then(|| pre_name.to_string());
+        let ignore_merges = matches!(pre_name, "llama3" | "llama-v3" | "llama-bpe" | "falcon3" | "lfm2" | "tekken" | "pixtral");
 
         let (byte_to_char, char_to_byte) = byte_unicode_map();
         let mut merges = HashMap::new();
@@ -161,6 +176,7 @@ impl Tokenizer {
         Ok(Tokenizer {
             kind,
             pre,
+            pre_unknown,
             tokens,
             types,
             scores,
@@ -488,6 +504,28 @@ fn category(c: char) -> u8 {
 
 /// Zerlegt Text so, wie es der reguläre Ausdruck des Tokenizers täte.
 pub fn pre_split(text: &str, pre: Pre) -> Vec<&str> {
+    if pre != Pre::Gpt2Digits {
+        return pre_split_one(text, pre);
+    }
+    // Erst jede Ziffer für sich abtrennen, dann die Stücke dazwischen wie GPT-2.
+    let mut out = Vec::new();
+    let mut start = 0;
+    for (pos, c) in text.char_indices() {
+        if category(c) == NUMBER {
+            if start < pos {
+                out.extend(pre_split_one(&text[start..pos], Pre::Gpt2));
+            }
+            start = pos + c.len_utf8();
+            out.push(&text[pos..start]);
+        }
+    }
+    if start < text.len() {
+        out.extend(pre_split_one(&text[start..], Pre::Gpt2));
+    }
+    out
+}
+
+fn pre_split_one(text: &str, pre: Pre) -> Vec<&str> {
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     let n = chars.len();
     let cat: Vec<u8> = chars.iter().map(|&(_, c)| category(c)).collect();
@@ -505,9 +543,10 @@ pub fn pre_split(text: &str, pre: Pre) -> Vec<&str> {
         let lower = |k: usize| if k < n { chars[k].1.to_ascii_lowercase() } else { '\0' };
         let ci = pre != Pre::Gpt2;
         let mut end = None;
+        let tekken = pre == Pre::Tekken;
 
         // Englische Verkürzungen: 's 't 're 've 'm 'll 'd
-        if c == '\'' && i + 1 < n {
+        if c == '\'' && i + 1 < n && !tekken {
             let (a, b) = if ci { (lower(i + 1), lower(i + 2)) } else { (chars[i + 1].1, if i + 2 < n { chars[i + 2].1 } else { '\0' }) };
             if matches!(a, 's' | 't' | 'm' | 'd') {
                 end = Some(i + 2);
@@ -541,6 +580,56 @@ pub fn pre_split(text: &str, pre: Pre) -> Vec<&str> {
                         end = Some(k);
                     }
                 }
+                Pre::Tekken => {
+                    // Buchstaben und Markierungszeichen bilden Wörter; ein Wort
+                    // ist "GROSS*klein+" oder "GROSS+klein*", davor höchstens ein
+                    // Zeichen, das weder Buchstabe, Ziffer noch Zeilenende ist.
+                    let lm = |k: usize| cat[k] == LETTER || cat[k] == MARK;
+                    let up = |k: usize| lm(k) && !chars[k].1.is_ascii_lowercase();
+                    let lo = |k: usize| lm(k) && !chars[k].1.is_ascii_uppercase();
+                    let run = |from: usize, f: &dyn Fn(usize) -> bool| (from..n).take_while(|&k| f(k)).count();
+                    let alt1 = |s: usize| {
+                        let r1 = run(s, &up);
+                        (0..=r1).rev().find_map(|k| match run(s + k, &lo) {
+                            0 => None,
+                            r2 => Some(s + k + r2),
+                        })
+                    };
+                    let alt2 = |s: usize| match run(s, &up) {
+                        0 => None,
+                        r1 => Some(s + r1 + run(s + r1, &lo)),
+                    };
+                    let prefix = !is_nl(i) && cat[i] != LETTER && cat[i] != NUMBER && i + 1 < n;
+                    end = prefix
+                        .then(|| alt1(i + 1))
+                        .flatten()
+                        .or_else(|| alt1(i))
+                        .or_else(|| prefix.then(|| alt2(i + 1)).flatten())
+                        .or_else(|| alt2(i));
+                    if end.is_none() && is_num(i) {
+                        end = Some(i + 1);
+                    }
+                    if end.is_none() {
+                        // ' ?[^\s\p{L}\p{N}]+[\r\n/]*'
+                        let other = |k: usize| !is_ws(k) && cat[k] != LETTER && cat[k] != NUMBER;
+                        let j = if c == ' ' { i + 1 } else { i };
+                        if j < n && other(j) {
+                            let mut k = j + run(j, &other);
+                            while k < n && (is_nl(k) || chars[k].1 == '/') {
+                                k += 1;
+                            }
+                            end = Some(k);
+                        }
+                    }
+                    // \s*[\r\n]+
+                    if end.is_none() && is_ws(i) {
+                        let ws = run(i, &is_ws);
+                        if let Some(l) = (i..i + ws).rev().find(|&k| is_nl(k)) {
+                            end = Some(l + 1);
+                        }
+                    }
+                }
+                Pre::Gpt2Digits => unreachable!("wird vorher in Stücke ohne Ziffern zerlegt"),
                 _ => {
                     // [^\r\n\p{L}\p{N}]?\p{L}+
                     if is_letter(i) {

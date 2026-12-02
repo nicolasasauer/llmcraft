@@ -142,6 +142,9 @@ impl Backend for LmStudio {
         if let Some(seed) = s.seed {
             body["seed"] = json!(seed);
         }
+        if !s.stop.is_empty() {
+            body["stop"] = json!(s.stop);
+        }
 
         let resp = match self.http.post(format!("{}/api/v0/chat/completions", self.base)).json(&body).send().await {
             Ok(r) => r,

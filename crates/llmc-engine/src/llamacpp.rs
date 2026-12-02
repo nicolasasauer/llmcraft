@@ -269,6 +269,9 @@ impl Backend for LlamaCpp {
         if let Some(seed) = s.seed {
             body["seed"] = json!(seed);
         }
+        if !s.stop.is_empty() {
+            body["stop"] = json!(s.stop);
+        }
         if let Some(t) = req.think {
             body["chat_template_kwargs"] = json!({"enable_thinking": t});
         }

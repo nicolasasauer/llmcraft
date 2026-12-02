@@ -485,17 +485,99 @@ fn dot_decoded(q: &[i8], sc: &[f32], mn: &[f32], aq: &[i8], ad: &[f32], as16: &[
     acc
 }
 
-/// Wie [`dot_decoded`], aber ohne den Minimum-Term (den rechnet der Aufrufer
-/// mit [`dot_f32`] über `mn` und `ds16`). Mit AVX2 per Hand vektorisiert.
-#[inline(always)]
-pub fn dot_scaled(q: &[i8], sc: &[f32], aq: &[i8], ad: &[f32]) -> f32 {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if cfg!(target_feature = "avx2") || crate::ops::has_avx2() {
-            // SAFETY: AVX2 ist geprüft, die Längen passen (Vielfache von 32).
-            return unsafe { dot_scaled_avx2(q, sc, aq, ad) };
+/// Welcher Rechenkern das Skalarprodukt der int8-Werte rechnet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kernel {
+    /// x86-64 mit AVX2 und FMA, von Hand vektorisiert.
+    Avx2,
+    /// ARM64 mit NEON, von Hand vektorisiert.
+    Neon,
+    /// Überall sonst: einfacher Code, den der Compiler vektorisiert.
+    Portable,
+}
+
+impl Kernel {
+    pub fn name(self) -> &'static str {
+        match self {
+            Kernel::Avx2 => "AVX2",
+            Kernel::Neon => "NEON",
+            Kernel::Portable => "portabel (ohne SIMD-Kern, langsamer)",
         }
     }
+}
+
+/// Der Kern für diesen Rechner. Ein SIMD-Kern wird nur genommen, wenn die CPU
+/// ihn kann und er bei einem Selbsttest dasselbe liefert wie der einfache Code.
+pub fn kernel() -> Kernel {
+    use std::sync::OnceLock;
+    static K: OnceLock<Kernel> = OnceLock::new();
+    *K.get_or_init(|| {
+        let wanted = if std::env::var_os("LLMCRAFT_NO_SIMD").is_some() { Kernel::Portable } else { detect_kernel() };
+        if wanted != Kernel::Portable && !self_test(wanted) {
+            return Kernel::Portable;
+        }
+        wanted
+    })
+}
+
+fn detect_kernel() -> Kernel {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+        return Kernel::Avx2;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("neon") {
+        return Kernel::Neon;
+    }
+    Kernel::Portable
+}
+
+/// Vergleicht einen SIMD-Kern mit dem einfachen Code auf festen Werten, die
+/// den ganzen Wertebereich abdecken.
+fn self_test(k: Kernel) -> bool {
+    let n = 256;
+    let mut seed = 0x2545_f491u32;
+    let mut rnd = |lo: i32, hi: i32| {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        lo + ((seed >> 16) as i32).rem_euclid(hi - lo + 1)
+    };
+    let mut q: Vec<i8> = (0..n).map(|_| rnd(-128, 127) as i8).collect();
+    let mut aq: Vec<i8> = (0..n).map(|_| rnd(-127, 127) as i8).collect();
+    // Die Ränder ausdrücklich: größte Beträge nebeneinander.
+    q[..4].copy_from_slice(&[-128, -128, 127, 127]);
+    aq[..4].copy_from_slice(&[-127, 127, -127, 127]);
+    let sc: Vec<f32> = (0..n / 16).map(|_| rnd(1, 200) as f32 / 64.0).collect();
+    let ad: Vec<f32> = (0..n / 32).map(|_| rnd(1, 200) as f32 / 128.0).collect();
+    let want = dot_scaled_portable(&q, &sc, &aq, &ad);
+    let got = dot_scaled_with(k, &q, &sc, &aq, &ad);
+    (got - want).abs() <= 1e-4 * want.abs().max(1.0)
+}
+
+/// Wie [`dot_decoded`], aber ohne den Minimum-Term (den rechnet der Aufrufer
+/// mit [`dot_f32`] über `mn` und `ds16`). `q` und `aq` sind gleich lang, ein
+/// Vielfaches von 32; `sc` hat einen Wert je 16, `ad` einen je 32 Werte.
+#[inline(always)]
+pub fn dot_scaled(q: &[i8], sc: &[f32], aq: &[i8], ad: &[f32]) -> f32 {
+    dot_scaled_with(kernel(), q, sc, aq, ad)
+}
+
+#[inline(always)]
+fn dot_scaled_with(k: Kernel, q: &[i8], sc: &[f32], aq: &[i8], ad: &[f32]) -> f32 {
+    // Die SIMD-Kerne lesen ohne Grenzprüfung: die Längen hier einmal sichern.
+    let nb = q.len() / 32;
+    assert!(aq.len() >= nb * 32 && sc.len() >= nb * 2 && ad.len() >= nb, "Längen passen nicht zusammen");
+    match k {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `kernel()` hat AVX2 und FMA geprüft, die Längen stehen oben.
+        Kernel::Avx2 => unsafe { dot_scaled_avx2(q, sc, aq, ad) },
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: `kernel()` hat NEON geprüft, die Längen stehen oben.
+        Kernel::Neon => unsafe { dot_scaled_neon(q, sc, aq, ad) },
+        _ => dot_scaled_portable(q, sc, aq, ad),
+    }
+}
+
+fn dot_scaled_portable(q: &[i8], sc: &[f32], aq: &[i8], ad: &[f32]) -> f32 {
     let mut acc = 0f32;
     for b in 0..q.len() / 32 {
         let (w, x) = (&q[b * 32..b * 32 + 32], &aq[b * 32..b * 32 + 32]);
@@ -510,12 +592,41 @@ pub fn dot_scaled(q: &[i8], sc: &[f32], aq: &[i8], ad: &[f32]) -> f32 {
     acc
 }
 
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dot_scaled_neon(q: &[i8], sc: &[f32], aq: &[i8], ad: &[f32]) -> f32 {
+    use std::arch::aarch64::*;
+    let nb = q.len() / 32;
+    let qp = q.as_ptr();
+    let ap = aq.as_ptr();
+    let mut acc0 = vdupq_n_f32(0.0);
+    let mut acc1 = vdupq_n_f32(0.0);
+    for b in 0..nb {
+        let d = *ad.get_unchecked(b);
+        // Zwei Gruppen zu je 16 Werten; i8·i8 passt in i16, je zwei Produkte in i32.
+        let w0 = vld1q_s8(qp.add(b * 32));
+        let x0 = vld1q_s8(ap.add(b * 32));
+        let w1 = vld1q_s8(qp.add(b * 32 + 16));
+        let x1 = vld1q_s8(ap.add(b * 32 + 16));
+        let s0 = vaddq_s32(
+            vpaddlq_s16(vmull_s8(vget_low_s8(w0), vget_low_s8(x0))),
+            vpaddlq_s16(vmull_s8(vget_high_s8(w0), vget_high_s8(x0))),
+        );
+        let s1 = vaddq_s32(
+            vpaddlq_s16(vmull_s8(vget_low_s8(w1), vget_low_s8(x1))),
+            vpaddlq_s16(vmull_s8(vget_high_s8(w1), vget_high_s8(x1))),
+        );
+        acc0 = vfmaq_n_f32(acc0, vcvtq_f32_s32(s0), *sc.get_unchecked(2 * b) * d);
+        acc1 = vfmaq_n_f32(acc1, vcvtq_f32_s32(s1), *sc.get_unchecked(2 * b + 1) * d);
+    }
+    vaddvq_f32(vaddq_f32(acc0, acc1))
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn dot_scaled_avx2(q: &[i8], sc: &[f32], aq: &[i8], ad: &[f32]) -> f32 {
     use std::arch::x86_64::*;
     let nb = q.len() / 32;
-    debug_assert!(aq.len() >= nb * 32 && sc.len() >= nb * 2 && ad.len() >= nb);
     let ones = _mm256_set1_epi16(1);
     let mut acc0 = _mm256_setzero_ps();
     let mut acc1 = _mm256_setzero_ps();
@@ -552,17 +663,26 @@ unsafe fn dot_scaled_avx2(q: &[i8], sc: &[f32], aq: &[i8], ad: &[f32]) -> f32 {
 
 #[inline(always)]
 pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
-    // Acht getrennte Summen, damit der Compiler vektorisieren darf.
-    let mut s = [0f32; 8];
-    let n8 = a.len() / 8 * 8;
-    for i in (0..n8).step_by(8) {
-        for k in 0..8 {
-            s[k] += a[i + k] * b[i + k];
+    // 32 getrennte Summen: Der Compiler macht daraus vier unabhängige
+    // Vektor-Summen, die sich nicht gegenseitig aufhalten (gemessen gut
+    // doppelt so schnell wie eine einzige).
+    const W: usize = 32;
+    let n = a.len().min(b.len());
+    let (a, b) = (&a[..n], &b[..n]);
+    let mut s = [0f32; W];
+    let (ca, cb) = (a.chunks_exact(W), b.chunks_exact(W));
+    let (ra, rb) = (ca.remainder(), cb.remainder());
+    for (x, y) in ca.zip(cb) {
+        for k in 0..W {
+            s[k] += x[k] * y[k];
         }
     }
-    let mut acc = s.iter().sum::<f32>();
-    for i in n8..a.len() {
-        acc += a[i] * b[i];
+    let mut acc = 0f32;
+    for k in 0..W / 2 {
+        acc += s[k] + s[k + W / 2];
+    }
+    for (x, y) in ra.iter().zip(rb) {
+        acc += x * y;
     }
     acc
 }
@@ -611,6 +731,12 @@ mod kernel_tests {
     }
 
     #[test]
+    fn detected_kernel_passes_self_test() {
+        assert!(self_test(detect_kernel()), "{:?} weicht vom einfachen Code ab", detect_kernel());
+        assert!(self_test(Kernel::Portable));
+    }
+
+    #[test]
     fn simd_dot_matches_scalar() {
         let mut seed = 7u32;
         let mut rnd = || {
@@ -624,8 +750,10 @@ mod kernel_tests {
             let sc: Vec<f32> = (0..n / 16).map(|_| (rnd() % 100) as f32 / 37.0).collect();
             let ad: Vec<f32> = (0..n / 32).map(|_| (rnd() % 100) as f32 / 53.0).collect();
             let want = scalar(&q, &sc, &aq, &ad);
-            let got = dot_scaled(&q, &sc, &aq, &ad);
-            assert!((got - want).abs() <= 1e-3 * want.abs().max(1.0), "[{lo},{hi}]: {got} vs {want}");
+            for k in [detect_kernel(), Kernel::Portable] {
+                let got = dot_scaled_with(k, &q, &sc, &aq, &ad);
+                assert!((got - want).abs() <= 1e-3 * want.abs().max(1.0), "{k:?} [{lo},{hi}]: {got} vs {want}");
+            }
         }
     }
 }

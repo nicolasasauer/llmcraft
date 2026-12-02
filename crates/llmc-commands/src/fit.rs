@@ -81,7 +81,45 @@ pub(crate) async fn hw_snapshot() -> Result<HwSnapshot, CmdError> {
     tokio::task::spawn_blocking(HwSnapshot::read).await.map_err(|e| CmdError::failed(format!("hardware could not be read: {e}")))
 }
 
-/// The memory estimate for a model at a context length.
+/// Where a model computes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Compute {
+    /// On the graphics card; what does not fit runs on the CPU.
+    Gpu,
+    /// On the CPU, in main memory.
+    Cpu,
+}
+
+/// Whether a downloaded GGUF file can run on the graphics card on this
+/// machine: there is a GPU and a backend that uses it (llama-server). The
+/// built-in engine computes on the CPU.
+pub(crate) async fn local_compute(ctx: &Ctx, hw: &HwSnapshot) -> Compute {
+    if hw.gpu.is_none() {
+        return Compute::Cpu;
+    }
+    match ctx.engine.backends().find(|b| b.id() == "llamacpp") {
+        Some(b) if b.health().await.reachable => Compute::Gpu,
+        _ => Compute::Cpu,
+    }
+}
+
+/// The memory estimate for where the model computes: against free graphics
+/// memory on the GPU, against free main memory on the CPU.
+pub fn estimate_on(compute: Compute, summary: &ModelSummary, weights: u64, context_length: u32, kv: KvType, hw: &HwSnapshot) -> FitReport {
+    match compute {
+        Compute::Gpu => estimate(summary, weights, context_length, kv, hw),
+        Compute::Cpu => llmc_hw::estimate_cpu(&FitInput {
+            weights_bytes: weights,
+            kv_bytes_per_token: summary.kv_bytes_per_token(kv),
+            context_length: context_length as u64,
+            vram_free_bytes: hw.vram_free.clone(),
+            ram_available_bytes: hw.ram_available.clone(),
+        }),
+    }
+}
+
+/// The memory estimate for a model on the graphics card at a context length.
 pub fn estimate(summary: &ModelSummary, weights: u64, context_length: u32, kv: KvType, hw: &HwSnapshot) -> FitReport {
     llmc_hw::estimate(&FitInput {
         weights_bytes: weights,
@@ -203,6 +241,8 @@ pub struct FitResult {
     pub source: String,
     pub context_length: u32,
     pub kv_type: KvType,
+    /// Where the model would compute on this machine; the estimate is for that.
+    pub compute: Compute,
     pub hardware: HwSnapshot,
     pub report: FitReport,
 }
@@ -213,8 +253,9 @@ pub async fn fit(ctx: &Ctx, args: FitArgs) -> Result<FitResult, CmdError> {
     let kv = parse_kv(args.kv.as_deref())?;
     let r = resolve(ctx, &TargetArgs { target: args.target, quant: args.quant, file: args.file }).await?;
     let hardware = hw_snapshot().await?;
-    let report = estimate(&r.header().summary(), r.weights(), context_length, kv, &hardware);
-    Ok(FitResult { source: r.source(), context_length, kv_type: kv, hardware, report })
+    let compute = local_compute(ctx, &hardware).await;
+    let report = estimate_on(compute, &r.header().summary(), r.weights(), context_length, kv, &hardware);
+    Ok(FitResult { source: r.source(), context_length, kv_type: kv, compute, hardware, report })
 }
 
 /// One line naming the GPU and its free memory, for people.
@@ -244,7 +285,7 @@ command!(
     FitCmd,
     "model.fit",
     "Does the model fit?",
-    "Estimates whether a model fits into graphics memory at a context length: fits, tight, partly on the CPU, too large, or not estimable with the reason.",
+    "Estimates whether a model fits into memory at a context length: fits, tight, partly on the CPU, too large, or not estimable with the reason. The estimate is against graphics memory when a GPU backend (llama-server) is available, otherwise against main memory, because the built-in engine computes on the CPU; `compute` says which.",
     Effect::Network,
     schema::object(
         {

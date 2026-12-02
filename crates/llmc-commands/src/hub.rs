@@ -1,6 +1,6 @@
 //! Hugging Face as a source of models: `hub.search`, `hub.files`, `hub.pull`.
 
-use crate::fit::{HwSnapshot, check_context, estimate, hw_snapshot, parse_kv};
+use crate::fit::{Compute, HwSnapshot, check_context, estimate_on, hw_snapshot, local_compute, parse_kv};
 use crate::{CmdError, Ctx, Effect, ErrorKind, Progress, command, schema};
 use llmc_core::Fact;
 use llmc_gguf::{KvType, ModelSummary};
@@ -65,6 +65,8 @@ pub struct RepoFiles {
     pub summary_error: Option<String>,
     pub context_length: u32,
     pub kv_type: KvType,
+    /// Where a downloaded file would compute on this machine; the hardware check is for that.
+    pub compute: Compute,
     pub hardware: HwSnapshot,
     pub variants: Vec<FileRow>,
 }
@@ -76,7 +78,7 @@ impl RepoFiles {
         self.hardware = hardware;
         for row in &mut self.variants {
             row.fit = match (&self.summary, &row.auxiliary) {
-                (Some(s), None) => Some(estimate(s, row.size_bytes, context_length, self.kv_type, &self.hardware)),
+                (Some(s), None) => Some(estimate_on(self.compute, s, row.size_bytes, context_length, self.kv_type, &self.hardware)),
                 _ => None,
             };
         }
@@ -111,7 +113,8 @@ pub async fn files(ctx: &Ctx, args: FilesArgs) -> Result<RepoFiles, CmdError> {
         })
         .collect();
     let hardware = hw_snapshot().await?;
-    let mut out = RepoFiles { repo: args.repo, summary, summary_error, context_length, kv_type, hardware: hardware.clone(), variants: rows };
+    let compute = local_compute(ctx, &hardware).await;
+    let mut out = RepoFiles { repo: args.repo, summary, summary_error, context_length, kv_type, compute, hardware: hardware.clone(), variants: rows };
     out.refit(context_length, hardware);
     Ok(out)
 }
@@ -164,7 +167,8 @@ pub async fn pull_plan(ctx: &Ctx, args: &PullArgs) -> Result<PullPlan, CmdError>
         ctx.hub.remote_header(&args.repo, &first.path).await.map_err(|e| CmdError::failed(format!("the GGUF header cannot be read: {e}")))?;
     let summary = header.summary();
     let hw = hw_snapshot().await?;
-    let fit = estimate(&summary, variant.total_size(), llmc_engine::DEFAULT_CONTEXT, KvType::default(), &hw);
+    let compute = local_compute(ctx, &hw).await;
+    let fit = estimate_on(compute, &summary, variant.total_size(), llmc_engine::DEFAULT_CONTEXT, KvType::default(), &hw);
     Ok(PullPlan { variant, summary, fit })
 }
 
@@ -174,7 +178,7 @@ pub async fn pull_planned(ctx: &Ctx, plan: PullPlan, force: bool) -> Result<Pull
     if fit.verdict == Verdict::TooLarge && !force {
         return Err(CmdError::new(
             ErrorKind::Unsupported,
-            "the model fits neither graphics memory nor main memory; pass force to download it anyway",
+            "the model does not fit into the memory of this computer; pass force to download it anyway",
         ));
     }
     let total = variant.total_size();

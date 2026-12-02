@@ -24,18 +24,22 @@ pub mod fit;
 mod hub;
 mod links;
 mod models;
+pub mod plan;
 pub mod schema;
 pub mod secrets;
 pub mod settings;
+pub mod starter;
 
 pub use chat::{ChatArgs, ChatResult, NEW_CHAT, chat};
 pub use chats::{Chat, ChatIdArgs, ChatStore, ChatSummary, ChatsListArgs, MessageState, StoredMessage, chats_delete, chats_get, chats_list};
 pub use doctor::{DoctorArgs, DoctorReport, doctor};
-pub use fit::{FitArgs, FitResult, HwSnapshot, InfoReport, TargetArgs, fit, info};
+pub use fit::{Compute, FitArgs, FitResult, HwSnapshot, InfoReport, TargetArgs, fit, info};
 pub use hub::{FileRow, FilesArgs, PullArgs, PullPlan, PullResult, RepoFiles, SearchArgs, files, pull, pull_plan, pull_planned, search};
 pub use links::{Links, LinksArgs, links};
 pub use models::{ModelsArgs, models};
+pub use plan::{LoadPlan, OptimizeArgs, Optimized, PlanArgs, PlanNote, optimize, plan};
 pub use settings::{Prefs, SettingsHandle, SettingsReport, SettingsSetArgs, Think, settings_get, settings_set};
+pub use starter::{Starter, StarterClass, StarterEntry, Starters, StartersArgs, starters};
 pub use tokio_util::sync::CancellationToken;
 
 use async_trait::async_trait;
@@ -287,7 +291,7 @@ impl Registry {
     /// Every built-in command.
     pub fn with_defaults() -> Self {
         let mut r = Self::empty();
-        let all: [Box<dyn Command>; 16] = [
+        let all: [Box<dyn Command>; 19] = [
             Box::new(links::Cmd),
             Box::new(doctor::Cmd),
             Box::new(settings::GetCmd),
@@ -295,6 +299,9 @@ impl Registry {
             Box::new(models::Cmd),
             Box::new(fit::InfoCmd),
             Box::new(fit::FitCmd),
+            Box::new(plan::PlanCmd),
+            Box::new(plan::OptimizeCmd),
+            Box::new(starter::Cmd),
             Box::new(hub::SearchCmd),
             Box::new(hub::FilesCmd),
             Box::new(hub::PullCmd),

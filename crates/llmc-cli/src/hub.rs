@@ -52,6 +52,14 @@ pub async fn files(ctx: &Ctx, repo: String, context_length: u32, kv: String, jso
     }
     let check = fp("Hardware check for {n} tokens of context · {gpu}", &[("n", &r.context_length.to_string()), ("gpu", &gpu_label(&r.hardware))]);
     println!("{}", ui::dim(&check));
+    if r.compute == llmc_commands::Compute::Cpu && r.hardware.gpu.is_some() {
+        println!(
+            "{}",
+            ui::dim(t(
+                "The check is for the CPU: the built-in engine does not use the graphics card. With llama-server installed, it checks against graphics memory."
+            ))
+        );
+    }
     if let Some(e) = &r.summary_error {
         println!("{}", ui::yellow(&fp("The GGUF header cannot be read, so there is no hardware check: {reason}", &[("reason", e)])));
     }

@@ -116,6 +116,57 @@ pub fn estimate(input: &FitInput) -> FitReport {
     FitReport { gpu_fraction: Fact::known(fraction), verdict, reason, ..base }
 }
 
+/// Dieselbe Schätzung für ein Modell, das ganz auf der CPU rechnet: Gewichte,
+/// KV-Cache und Puffer müssen in den freien Arbeitsspeicher passen. Der
+/// Grafikspeicher spielt keine Rolle; `gpu_fraction` ist 0.
+pub fn estimate_cpu(input: &FitInput) -> FitReport {
+    let kv = input.kv_bytes_per_token.clone().map(|b| (b * input.context_length as f64).round() as u64);
+    let mut kv_cache_bytes = kv.clone();
+    if let Some(n) = &input.kv_bytes_per_token.note {
+        kv_cache_bytes.note = Some(n.clone());
+    }
+    let on_cpu = || Fact::known_with_note(0.0, "rechnet auf der CPU");
+
+    let Some(&kv_bytes) = kv.get() else {
+        return FitReport {
+            weights_bytes: input.weights_bytes,
+            kv_cache_bytes,
+            overhead_bytes: Fact::unknown("ohne KV-Cache keine Gesamtschätzung"),
+            total_bytes: Fact::unknown("KV-Cache nicht abschätzbar"),
+            vram_free_bytes: input.vram_free_bytes.clone(),
+            gpu_fraction: on_cpu(),
+            verdict: Verdict::NotEstimable,
+            reason: Some(format!("KV-Cache nicht abschätzbar: {}", input.kv_bytes_per_token.note.clone().unwrap_or_default())),
+        };
+    };
+    let ov = overhead(input.weights_bytes, kv_bytes);
+    let total = input.weights_bytes + kv_bytes + ov;
+    let base = FitReport {
+        weights_bytes: input.weights_bytes,
+        kv_cache_bytes,
+        overhead_bytes: Fact::known_with_note(ov, "Schätzung"),
+        total_bytes: Fact::known(total),
+        vram_free_bytes: input.vram_free_bytes.clone(),
+        gpu_fraction: on_cpu(),
+        verdict: Verdict::NotEstimable,
+        reason: None,
+    };
+    let Some(&ram) = input.ram_available_bytes.get() else {
+        return FitReport {
+            reason: Some(format!("freier Arbeitsspeicher unbekannt: {}", input.ram_available_bytes.note.clone().unwrap_or_default())),
+            ..base
+        };
+    };
+    let (verdict, reason) = if (total as f64) <= ram as f64 * 0.8 {
+        (Verdict::Fits, None)
+    } else if total <= ram {
+        (Verdict::Tight, Some("weniger als 20 % Arbeitsspeicher bleiben frei; das System kann auslagern und langsam werden".into()))
+    } else {
+        (Verdict::TooLarge, Some("passt nicht in den freien Arbeitsspeicher".into()))
+    };
+    FitReport { verdict, reason, ..base }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,6 +196,16 @@ mod tests {
         let r = estimate(&input(20 * GIB, 8 * GIB));
         assert_eq!(r.verdict, Verdict::PartialCpu);
         assert!(*r.gpu_fraction.get().unwrap() < 0.4);
+    }
+
+    #[test]
+    fn on_the_cpu_main_memory_decides_not_graphics_memory() {
+        // 4 GiB Grafikspeicher wären zu wenig, 32 GiB Arbeitsspeicher reichen.
+        let small_gpu = input(8 * GIB, 4 * GIB);
+        assert_eq!(estimate_cpu(&small_gpu).verdict, Verdict::Fits);
+        let mut little_ram = input(8 * GIB, 24 * GIB);
+        little_ram.ram_available_bytes = Fact::known(6 * GIB);
+        assert_eq!(estimate_cpu(&little_ram).verdict, Verdict::TooLarge);
     }
 
     #[test]

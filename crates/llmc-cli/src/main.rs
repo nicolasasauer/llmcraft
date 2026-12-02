@@ -86,6 +86,27 @@ enum Cmd {
         fit: target::FitArgs,
     },
 
+    /// Shows what a model needs with given settings, before it is loaded
+    Plan {
+        /// The model: backend/id or a unique name
+        model: String,
+        /// Context length in tokens (default 8192)
+        #[arg(long)]
+        ctx: Option<u32>,
+        /// How much of the model goes to the GPU: auto, max, off
+        #[arg(long, default_value = "auto", value_parser = run::parse_gpu)]
+        gpu: llmc_core::GpuMode,
+    },
+
+    /// Picks the settings that use this computer best for a model
+    Optimize {
+        /// The model: backend/id or a unique name
+        model: String,
+    },
+
+    /// Lists hand-picked models to start with, rated for this computer
+    Starters,
+
     /// Chats with a model (without --prompt: interactively)
     Run(run::RunArgs),
 
@@ -186,6 +207,9 @@ async fn run(cli: Cli) -> i32 {
         Cmd::Pull { repo, quant, file, force } => hub::pull(&ctx, PullArgs { repo, quant, file, force }, json).await,
         Cmd::Info { target } => target::info(&ctx, target, json).await,
         Cmd::Fit { target, fit } => target::fit(&ctx, target, fit, json).await,
+        Cmd::Plan { model, ctx: context, gpu } => target::plan(&ctx, model, context, gpu, json).await,
+        Cmd::Optimize { model } => target::optimize(&ctx, model, json).await,
+        Cmd::Starters => target::starters(&ctx, json).await,
         Cmd::Run(args) => run::run(&ctx, args, json).await,
         Cmd::Chats { command } => store::chats(&ctx, command, json).await,
         Cmd::Settings { command } => store::settings(&ctx, command, json).await,

@@ -1,0 +1,61 @@
+name: Release
+
+# Baut LLM Craft für Windows, macOS und Linux, sobald ein Tag `v…` gepusht wird,
+# und legt die Archive in einen Release-ENTWURF. Veröffentlicht wird nichts von
+# selbst: Den Entwurf gibt ein Mensch auf GitHub frei.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, name: windows-x64, ext: ".exe" }
+          - { os: macos-latest, name: macos-arm64, ext: "" }
+          - { os: ubuntu-latest, name: linux-x64, ext: "" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Bauen
+        run: cargo build --release --locked -p llmc-app -p llmc-cli
+      - name: Packen
+        shell: bash
+        run: |
+          dir="llmcraft-${{ github.ref_name }}-${{ matrix.name }}"
+          mkdir "$dir"
+          cp "target/release/llmcraft${{ matrix.ext }}" "target/release/llmcraft-cli${{ matrix.ext }}" "$dir/"
+          cp README.md LICENSE-MIT LICENSE-APACHE "$dir/"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            7z a "$dir.zip" "$dir" > /dev/null
+          else
+            tar -czf "$dir.tar.gz" "$dir"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: llmcraft-${{ matrix.name }}
+          path: |
+            llmcraft-*.zip
+            llmcraft-*.tar.gz
+
+  draft:
+    name: Release-Entwurf
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - name: Entwurf anlegen
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${{ github.ref_name }}" --repo "${{ github.repository }}" --draft --title "LLM Craft ${{ github.ref_name }}" --generate-notes llmcraft-*

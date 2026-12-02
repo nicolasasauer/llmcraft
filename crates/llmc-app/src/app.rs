@@ -1,6 +1,7 @@
 //! Das Fenster: links die Seitenleiste mit Marke, Bereichen und
 //! Hardware-Anzeige, rechts der gewählte Bereich, unten die Statusleiste.
 
+use crate::connect::Connect;
 use crate::discover::Discover;
 use crate::kit::{self, Pal};
 use crate::library::Library;
@@ -44,17 +45,19 @@ pub enum View {
     Chat,
     Library,
     Discover,
+    Connect,
     System,
 }
 
 impl View {
-    const ALL: [View; 4] = [View::Chat, View::Library, View::Discover, View::System];
+    const ALL: [View; 5] = [View::Chat, View::Library, View::Discover, View::Connect, View::System];
 
     fn label(self) -> &'static str {
         match self {
             View::Chat => t("Chat"),
             View::Library => t("Library"),
             View::Discover => t("Discover"),
+            View::Connect => t("Connect"),
             View::System => t("System"),
         }
     }
@@ -64,6 +67,7 @@ impl View {
             View::Chat => "note",
             View::Library => "layers",
             View::Discover => "globe",
+            View::Connect => "link",
             View::System => "gauge",
         }
     }
@@ -159,6 +163,7 @@ pub struct App {
     view: View,
     library: Library,
     discover: Discover,
+    connect: Connect,
     workbench: Workbench,
     system: System,
     logo: Option<egui::TextureHandle>,
@@ -211,6 +216,7 @@ impl App {
         let mut app = App {
             library: Library::new(core.clone()),
             discover: Discover::new(core.clone()),
+            connect: Connect::new(core.clone()),
             workbench: Workbench::new(core.clone()),
             system: System::new(core.clone()),
             core,
@@ -400,6 +406,7 @@ impl App {
             View::Chat => self.workbench.ui(&mut main_ui),
             View::Library => self.library.ui(&mut main_ui),
             View::Discover => self.discover.ui(&mut main_ui),
+            View::Connect => self.connect.ui(&mut main_ui),
             View::System => self.system.ui(&mut main_ui),
         }
         ui.allocate_rect(full, Sense::hover());
@@ -508,6 +515,7 @@ impl ShellApp for App {
 
     fn close_requested(&mut self) -> CloseDecision {
         self.workbench.stop();
+        self.connect.stop();
         if let Err(e) = self.core.cmd.settings.flush() {
             eprintln!("LLM Craft could not save its settings: {e}");
         }

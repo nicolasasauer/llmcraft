@@ -28,8 +28,10 @@ Der erste Build dauert länger, weil die Desktop-App das Craft-Framework aus
 ![Chat](docs/images/chat.png)
 
 - **Chat:** Modellwahl oben, Verlauf als Unterhaltung mit einfachem Markdown (Listen, Fettdruck, Codeblöcke mit Kopierknopf), Denkschritte live und danach eingeklappt, Messwerte unter jeder Antwort. Ohne Modell zeigt der Chat die vorhandenen Modelle zum Anklicken, ein neuer Chat Vorschläge zum Einstieg. Enter sendet, Shift+Enter bricht die Zeile um. Rechts lassen sich die gespeicherten Chats und die Einstellungen einblenden: System-Prompt, Antwortstil (Präzise, Ausgewogen, Kreativ oder eigene Temperatur), Denkschritte, Kontext und GPU. Chats und Einstellungen bleiben über Neustarts erhalten; eine unterbrochene Antwort ist als solche markiert und lässt sich erneut anfordern.
+- **Ressourcenbedarf vor dem Laden:** In den Einstellungen des Chats steht, was das gewählte Modell mit den gewählten Einstellungen braucht (Gewichte, Speicher für den Kontext, Puffer) und ob es auf der Grafikkarte oder der CPU rechnet; die Ampel dazu steht auch oben neben dem Modell. „Für diesen Rechner optimieren“ wählt die Einstellungen, die die Hardware am besten nutzen: dieselbe Datei über `llama-server`, wenn das die Grafikkarte nutzt, alles auf die GPU, wenn es passt, und den längsten Kontext, der noch passt. Jede Einstellung ist unter dem Feld erklärt.
 - **Bibliothek:** alle Modelle aller Backends als Karten mit Größe, Quantisierung, Kontext und Fähigkeiten; Filter nach Name und Backend.
-- **Entdecken:** Suche auf Hugging Face mit beliebten Vorschlägen, Dateien eines Repos mit Hardware-Ampel je Quantisierung und Kontextlänge. Die größte Variante, die in den Grafikspeicher passt, ist als „Empfohlen“ markiert. Downloads mit Fortschritt; ein fertiges Modell öffnet sich mit einem Klick im Chat.
+- **Entdecken:** vier handverlesene Modelle für den Einstieg, eines davon für diesen Rechner empfohlen und mit einem Klick zu laden; dazu die Suche auf Hugging Face mit beliebten Vorschlägen, Dateien eines Repos mit Hardware-Ampel je Quantisierung und Kontextlänge. Die größte Variante, die in den Grafikspeicher passt, ist als „Empfohlen“ markiert. Downloads mit Fortschritt; ein fertiges Modell öffnet sich mit einem Klick im Chat.
+- **Verbinden:** den API-Server ein- und ausschalten und die fertige Zeile kopieren, mit der ein KI-Agent (MCP) angebunden wird.
 - **System:** Backends mit Hinweisen, was fehlt, GPUs, Arbeitsspeicher und Ordner, wie `doctor`; dazu Modellordner, Hugging-Face-Token (Schlüsselbund) und Sprache.
 
 | Bibliothek | Entdecken | Dunkelmodus |
@@ -65,6 +67,9 @@ llmcraft-cli install-shortcut
 | `info <ziel>` | Metadaten einer GGUF-Datei, auch auf Hugging Face ohne Download (HTTP-Range) |
 | `fit <ziel> [--ctx N] [--kv f16\|q8_0\|q4_0]` | passt das Modell in den Grafikspeicher? |
 | `pull <besitzer/repo> [--quant Q4_K_M]` | herunterladen, fortsetzbar, mit SHA-256-Prüfung |
+| `starters` | handverlesene Modelle für den Einstieg, bewertet für diesen Rechner |
+| `plan <modell> [--ctx N] [--gpu auto\|max\|off]` | was das Modell mit diesen Einstellungen braucht und wo es rechnet, vor dem Laden |
+| `optimize <modell>` | die Einstellungen, die diesen Rechner am besten nutzen |
 | `run <modell> [-p "Frage"]` | chatten; ohne `-p` interaktiv |
 | `chats [list\|show <id>\|delete <id>]` | gespeicherte Chats; `run --chat new` beginnt einen, `run --chat <id>` setzt ihn fort |
 | `settings [show\|set …]` | Einstellungen zeigen und ändern |
@@ -129,7 +134,9 @@ Jede Aktion ist ein Befehl im Crate `llmc-commands`. Kommandozeile, Desktop-App 
 | `app.links`, `app.doctor` | read, network | Links; Diagnose von Backends, Hardware, Ordnern und Hugging Face |
 | `settings.get`, `settings.set` | read, files | Einstellungen lesen und ändern |
 | `models.list` | read | Modelle aller Backends |
-| `model.info`, `model.fit` | network | Metadaten einer GGUF-Datei; passt sie in den Grafikspeicher? |
+| `model.info`, `model.fit` | network | Metadaten einer GGUF-Datei; passt sie in den Speicher? |
+| `model.plan`, `model.optimize` | read | Ressourcenbedarf eines Modells mit gegebenen Einstellungen; die besten Einstellungen für diesen Rechner |
+| `hub.starters` | read | Modelle für den Einstieg, eines empfohlen |
 | `hub.search`, `hub.files`, `hub.pull` | network, files | suchen, Dateien eines Repos mit Hardware-Check, herunterladen |
 | `hub.token.status`, `hub.token.clear` | read, files | Hugging-Face-Token: woher es kommt; aus dem Schlüsselbund entfernen |
 | `chat.send` | load | Antwort eines Modells, auf Wunsch in einen gespeicherten Chat |
@@ -155,6 +162,14 @@ Ein Chat wird gespeichert, bevor das Modell rechnet, und laufend fortgeschrieben
 ## Sprache
 
 Die Texte von App und Kommandozeile stehen englisch im Code und werden über `craft-i18n` übersetzt (Crate `llmc-l10n`). Der deutsche Katalog liegt im Repo unter `crates/llmc-l10n/locales/de/llmcraft.tsv`. Die Sprache folgt dem System und lässt sich unter System oder mit `llmcraft-cli settings set --language de` festlegen. Meldungen aus den unteren Crates (Engine, Hub, GGUF) sind noch deutsch.
+
+## Grafikkarte oder CPU
+
+Die eigene Engine rechnet auf der CPU. Die Grafikkarte nutzen `llama-server`, Ollama und LM Studio. Die Ampel rechnet deshalb gegen den Grafikspeicher nur, wenn ein solches Backend da ist, sonst gegen den Arbeitsspeicher, und sagt dazu, wogegen sie rechnet. Liegt `llama-server` vor, erscheint jede eigene GGUF-Datei zusätzlich als `llamacpp/…`; „Optimieren“ wechselt dorthin.
+
+## Fertige Builds
+
+Ein gepushter Tag `v…` baut App und Kommandozeile für Windows, macOS und Linux und legt die Archive in einen Release-Entwurf (`.github/workflows/release.yml`). Der Workflow ist noch nicht gelaufen; ein Installer und die Signatur fehlen.
 
 ## Backends
 

@@ -196,7 +196,11 @@ fn pick_context(compute: Compute, facts: &Facts, hw: &HwSnapshot, max: Option<u6
         Compute::Gpu => u32::MAX,
         Compute::Cpu => CPU_CONTEXT_CAP,
     };
-    let steps: Vec<u32> = LADDER.iter().copied().filter(|&c| c <= cap && max.is_none_or(|m| c as u64 <= m)).collect();
+    let mut steps: Vec<u32> = LADDER.iter().copied().filter(|&c| c <= cap && max.is_none_or(|m| c as u64 <= m)).collect();
+    // A model with a shorter context than the ladder's shortest step gets all of its own.
+    if let (true, Some(m)) = (steps.is_empty(), max) {
+        steps.push(m.clamp(256, cap as u64) as u32);
+    }
     let verdict = |c: u32| report_for(compute, facts, c, hw).verdict;
     if let Some(&c) = steps.iter().find(|&&c| verdict(c) == Verdict::Fits) {
         return (c, true);
@@ -300,6 +304,13 @@ mod tests {
     fn the_context_never_exceeds_what_the_model_supports() {
         let (context, _) = pick_context(Compute::Gpu, &facts(), &hw(Some(48 * GIB), 64 * GIB), Some(4096));
         assert!(context <= 4096);
+    }
+
+    #[test]
+    fn a_model_with_a_very_short_context_gets_all_of_it_and_no_more() {
+        let (context, fits) = pick_context(Compute::Cpu, &facts(), &hw(None, 64 * GIB), Some(512));
+        assert_eq!(context, 512);
+        assert!(fits);
     }
 
     #[test]

@@ -277,3 +277,79 @@ action	Search	Suchen
 	Write a Rust function that checks whether a word is a palindrome, with tests.	Schreibe eine Rust-Funktion, die prüft, ob ein Wort ein Palindrom ist, mit Tests.
 	Summarize	Fasse zusammen
 	Summarize the most important differences between RAM and VRAM in three bullet points.	Fasse die wichtigsten Unterschiede zwischen RAM und VRAM in drei Stichpunkten zusammen.
+	Connect	Verbinden
+	Let other programs and AI agents use your local models	Andere Programme und KI-Agenten deine lokalen Modelle nutzen lassen
+	The API server has stopped. The port may be in use by another program.	Der API-Server hat sich beendet. Vielleicht nutzt ein anderes Programm den Port.
+	The port must be a number between 1 and 65535.	Der Port muss eine Zahl zwischen 1 und 65535 sein.
+	llmcraft-cli was not found next to the app; the API server is part of it.	llmcraft-cli liegt nicht neben der App; der API-Server gehört dazu.
+	The API server could not be started: {reason}	Der API-Server ließ sich nicht starten: {reason}
+	API server	API-Server
+	running	läuft
+	off	aus
+	Programs that speak the OpenAI interface (editors, chat front ends, your own scripts) can use your local models through it. It only listens on this computer; nothing is reachable from the network.	Programme, die die OpenAI-Schnittstelle sprechen (Editoren, Chat-Oberflächen, eigene Skripte), nutzen darüber deine lokalen Modelle. Er lauscht nur auf diesem Rechner; aus dem Netz ist nichts erreichbar.
+	Address (base URL) to enter in the other program	Adresse (Base URL), die du im anderen Programm einträgst
+	As the API key, enter anything; as the model, a name from the library such as llmcraft/…	Als API-Schlüssel genügt ein beliebiger Text; als Modell ein Name aus der Bibliothek wie llmcraft/…
+	Stop the server	Server beenden
+	Port	Port
+	Start the server	Server starten
+	The number other programs use to find the server. Keep the default unless another program already uses it.	Die Nummer, unter der andere Programme den Server finden. Lass die Vorgabe stehen, solange kein anderes Programm sie schon nutzt.
+	AI agents (MCP)	KI-Agenten (MCP)
+	An AI agent such as Claude Code can operate LLM Craft: list models, download them, and ask a local model. The agent may only read and write in the folders you name; everything else is refused.	Ein KI-Agent wie Claude Code kann LLM Craft bedienen: Modelle auflisten, herunterladen und ein lokales Modell befragen. Der Agent darf nur in den Ordnern lesen und schreiben, die du nennst; alles andere wird abgelehnt.
+	llmcraft-cli was not found next to the app; agents connect through it.	llmcraft-cli liegt nicht neben der App; Agenten verbinden sich darüber.
+	Reading the folders…	Ordner werden gelesen…
+	For Claude Code, run this once in a terminal	Für Claude Code: einmal in einem Terminal ausführen
+	For other agents, the command that starts the MCP server	Für andere Agenten: der Befehl, der den MCP-Server startet
+	The agent may read the model folder, and write to the model folder (downloads) and the chat folder (stored chats). Both folders must exist; download a model or send a message once to create them.	Der Agent darf den Modellordner lesen und in den Modellordner (Downloads) und den Chat-Ordner (gespeicherte Chats) schreiben. Beide Ordner müssen existieren; lade einmal ein Modell oder sende eine Nachricht, dann gibt es sie.
+	Search for a model. LLM Craft shows for every file whether it fits this computer.	Suche nach einem Modell. LLM Craft zeigt zu jeder Datei, ob sie auf diesen Rechner passt.
+	Good models to start with	Gute Modelle für den Einstieg
+	The best of these that runs well on this computer	Das beste dieser Modelle, das auf diesem Rechner gut läuft
+	about {size} to download · {licence}	etwa {size} zum Herunterladen · {licence}
+	Small and quick, also on a laptop without a graphics card. Good for short questions and simple texts.	Klein und flott, auch auf einem Laptop ohne Grafikkarte. Gut für kurze Fragen und einfache Texte.
+	A good middle: clearly better answers and it can think step by step, still modest in memory.	Eine gute Mitte: deutlich bessere Antworten, kann Schritt für Schritt denken, braucht trotzdem wenig Speicher.
+	Better answers and reasoning, for a graphics card with 8 GB or more.	Bessere Antworten und Denkschritte, für eine Grafikkarte ab 8 GB.
+	The best answers of this list, for a graphics card with 12 GB or more.	Die besten Antworten dieser Liste, für eine Grafikkarte ab 12 GB.
+	Checked against your graphics memory: llama-server runs downloaded models on the graphics card.	Geprüft gegen deinen Grafikspeicher: llama-server rechnet geladene Modelle auf der Grafikkarte.
+	Checked against your main memory: the built-in engine computes on the CPU. Install llama-server (see System) to use the graphics card.	Geprüft gegen deinen Arbeitsspeicher: Die eigene Engine rechnet auf der CPU. Mit llama-server (siehe System) wird die Grafikkarte genutzt.
+	Checked against your main memory: no graphics card was found, so models compute on the CPU.	Geprüft gegen deinen Arbeitsspeicher: Es wurde keine Grafikkarte erkannt, Modelle rechnen auf der CPU.
+	Switched to the backend that runs this file on the graphics card.	Auf das Backend gewechselt, das diese Datei auf der Grafikkarte rechnet.
+	Context set to {n} tokens.	Kontext auf {n} Tokens gesetzt.
+	The context is left to the backend.	Den Kontext bestimmt das Backend.
+	The whole model runs on the graphics card.	Das ganze Modell läuft auf der Grafikkarte.
+	As much of the model as fits runs on the graphics card, the rest on the CPU.	So viel vom Modell wie passt läuft auf der Grafikkarte, der Rest auf der CPU.
+	The model runs on the CPU.	Das Modell läuft auf der CPU.
+	Resource use	Ressourcenbedarf
+	What this model needs with the settings below, estimated before it is loaded.	Was dieses Modell mit den Einstellungen unten braucht, geschätzt, bevor es geladen wird.
+	{need} of {free} free	{need} von {free} frei
+	runs on the graphics card	läuft auf der Grafikkarte
+	runs on the CPU	läuft auf der CPU
+	Model weights	Gewichte des Modells
+	Memory for the context	Speicher für den Kontext
+	Working buffers	Rechenpuffer
+	Optimize for this computer	Für diesen Rechner optimieren
+	Picks the settings that use your hardware best: the graphics card wherever possible, and the longest context that still fits.	Wählt die Einstellungen, die deine Hardware am besten nutzen: die Grafikkarte, wo immer möglich, und den längsten Kontext, der noch passt.
+	A standing instruction the model follows in every answer: its role, tone or language. Leave it empty for the model's normal behaviour.	Eine feste Anweisung, der das Modell in jeder Antwort folgt: Rolle, Ton oder Sprache. Leer lassen für das normale Verhalten des Modells.
+	Precise suits facts and code: the model picks the most likely words. Creative suits ideas and stories: answers vary more and can stray.	Präzise passt zu Fakten und Code: Das Modell nimmt die wahrscheinlichsten Wörter. Kreativ passt zu Ideen und Geschichten: Antworten fallen verschiedener aus und können abschweifen.
+	The number behind the answer style: 0 always gives the same answer, higher values make it more varied. It does not change memory use or speed.	Die Zahl hinter dem Antwortstil: 0 gibt immer dieselbe Antwort, höhere Werte machen sie abwechslungsreicher. Speicherbedarf und Tempo ändern sich dadurch nicht.
+	Some models think step by step before they answer. That often makes answers better and always makes them slower. Off answers at once; only models that can reason react to this.	Manche Modelle denken Schritt für Schritt, bevor sie antworten. Das macht Antworten oft besser und immer langsamer. Aus antwortet sofort; nur Modelle, die denken können, reagieren darauf.
+	Default (usually 8K)	Vorgabe (meist 8K)
+	How much text the model can keep in view at once: the chat so far plus its answer. A token is about three quarters of a word. Longer needs more memory and makes long chats slower; the model reloads when you change it.	Wie viel Text das Modell auf einmal im Blick behält: der bisherige Chat plus seine Antwort. Ein Token ist etwa ein Dreiviertelwort. Länger braucht mehr Speicher und macht lange Chats langsamer; bei einer Änderung lädt das Modell neu.
+	The graphics card computes answers many times faster than the CPU. Automatic lets the backend decide how much of the model goes there. Everything on the GPU is fastest when the model fits into graphics memory. CPU only keeps the graphics card free for other programs.	Die Grafikkarte rechnet Antworten um ein Vielfaches schneller als die CPU. Automatisch überlässt dem Backend, wie viel vom Modell dorthin kommt. Alles auf die GPU ist am schnellsten, wenn das Modell in den Grafikspeicher passt. Nur CPU hält die Grafikkarte für andere Programme frei.
+	graphics memory	Grafikspeicher
+	main memory	Arbeitsspeicher
+	Needs {need} of {free} free {place}. Details under Settings.	Braucht {need} von {free} freiem {place}. Details unter Einstellungen.
+	No graphics card was found, so the model computes on the CPU.	Es wurde keine Grafikkarte erkannt, das Modell rechnet auf der CPU.
+	The built-in engine computes on the CPU. The graphics card is used by llama-server, Ollama and LM Studio.	Die eigene Engine rechnet auf der CPU. Die Grafikkarte nutzen llama-server, Ollama und LM Studio.
+	The same file can run on the graphics card through llama-server. “Optimize” switches to it.	Dieselbe Datei kann über llama-server auf der Grafikkarte laufen. „Optimieren“ wechselt dorthin.
+	To use the graphics card, install llama-server; System says where to put it.	Für die Grafikkarte llama-server installieren; unter System steht, wohin.
+	The graphics card is switched off in the settings, so the model computes on the CPU.	Die Grafikkarte ist in den Einstellungen abgeschaltet, das Modell rechnet auf der CPU.
+	LM Studio takes context and GPU only when it loads a model; set them there.	LM Studio übernimmt Kontext und GPU nur beim Laden; stelle sie dort ein.
+	This backend does not expose the model file, so only its size is known and the total cannot be estimated.	Dieses Backend gibt die Modelldatei nicht preis; bekannt ist nur ihre Größe, der Gesamtbedarf lässt sich nicht schätzen.
+	The context is longer than the model supports.	Der Kontext ist länger, als das Modell unterstützt.
+	The check is for the CPU: the built-in engine does not use the graphics card. With llama-server installed, it checks against graphics memory.	Geprüft wird für die CPU: Die eigene Engine nutzt die Grafikkarte nicht. Mit installiertem llama-server wird gegen den Grafikspeicher geprüft.
+	Computes on	Rechnet auf
+	graphics card	Grafikkarte
+	CPU	CPU
+	Free	Frei
+	Start with: {command}	Starten mit: {command}
+	Rated for the {compute} of this computer · {gpu}	Bewertet für: {compute} dieses Rechners · {gpu}
+	recommended	empfohlen

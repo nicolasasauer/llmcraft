@@ -6,7 +6,7 @@
 //! das Modell läuft, und die Antwort, während sie entsteht. Die Ansicht zeigt
 //! den gespeicherten Chat und darüber nur, was gerade live dazukommt.
 
-use crate::app::{Core, Request, View, backend_name, ghost, primary_icon};
+use crate::app::{Core, Request, View, backend_name, ghost, primary_icon, soft};
 use crate::kit::{self, Pal};
 use crate::library::{display_name, short_tokens};
 use crate::state::{Loadable, Shared};
@@ -14,7 +14,7 @@ use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
 use craft::ui::choice::Segmented;
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _, Sizing};
-use craft::ui::display::{Spinner, Text};
+use craft::ui::display::{Badge, Spinner, Text};
 use craft::ui::notices::Notice;
 use craft::ui::pickers::Select;
 use craft::ui::primitives::SubmitKey;
@@ -22,8 +22,13 @@ use craft::ui::text::TextField;
 use craft::ui::value_drag::Slider;
 use egui::text::LayoutJob;
 use egui::{CornerRadius, FontId, Margin, TextFormat, Ui};
-use llmc_commands::{CancellationToken, Chat, ChatArgs, ChatIdArgs, ChatSummary, ChatsListArgs, MessageState, NEW_CHAT, Progress, Think};
+use llmc_commands::{
+    CancellationToken, Chat, ChatArgs, ChatIdArgs, ChatSummary, ChatsListArgs, Compute, LoadPlan, MessageState, NEW_CHAT, OptimizeArgs, Optimized,
+    PlanArgs, PlanNote, Progress, Think,
+};
+use llmc_core::human_bytes;
 use llmc_core::{Event, GpuMode, Metrics, Phase, Role};
+use llmc_hw::Verdict;
 use llmc_l10n::{f, t};
 
 /// Was von einer laufenden Antwort schon da ist.
@@ -117,6 +122,14 @@ pub struct Workbench {
     gpu: GpuMode,
     think: Think,
     pub(crate) side: Side,
+    /// Was das gewählte Modell mit den gewählten Einstellungen braucht (`model.plan`).
+    plan: Shared<Loadable<LoadPlan>>,
+    /// Für welche Wahl `plan` gilt: Modell, Kontext, GPU.
+    planned_for: Option<(String, u32, GpuMode)>,
+    /// Das Ergebnis von „Optimieren“, bis es übernommen ist (`model.optimize`).
+    optimized: Shared<Loadable<Optimized>>,
+    /// Was die letzte Optimierung geändert hat, zum Anzeigen.
+    optimize_summary: Option<String>,
 }
 
 /// Kontextlängen zur Auswahl, in Tokens; 0 überlässt sie dem Modell.
@@ -161,6 +174,10 @@ impl Workbench {
             gpu: prefs.gpu,
             think: prefs.think,
             side: Side::None,
+            plan: Shared::default(),
+            planned_for: None,
+            optimized: Shared::default(),
+            optimize_summary: None,
         };
         wb.refresh_chats();
         wb
@@ -228,8 +245,67 @@ impl Workbench {
         }
     }
 
+    /// Rechnet die Vorschau neu, wenn sich Modell, Kontext oder GPU geändert haben (`model.plan`).
+    fn refresh_plan(&mut self) {
+        if self.core.demo || self.model.is_empty() {
+            return;
+        }
+        let key = (self.model.clone(), self.ctx_len, self.gpu);
+        if self.planned_for.as_ref() == Some(&key) {
+            return;
+        }
+        self.planned_for = Some(key);
+        let args = PlanArgs { model: self.model.clone(), context_length: (self.ctx_len > 0).then_some(self.ctx_len), gpu: self.gpu };
+        self.core.load(&self.plan, move |cmd| async move { llmc_commands::plan(&cmd, args).await });
+    }
+
+    /// `model.optimize`: die beste Einstellung für diesen Rechner ermitteln.
+    fn optimize(&mut self) {
+        let model = self.model.clone();
+        self.optimize_summary = None;
+        self.core.load(&self.optimized, move |cmd| async move { llmc_commands::optimize(&cmd, OptimizeArgs { model }).await });
+    }
+
+    /// Übernimmt ein fertiges Ergebnis von „Optimieren“ in die Einstellungen.
+    fn apply_optimized(&mut self) {
+        let result = match &*self.optimized.lock() {
+            Loadable::Ready(o) => Ok(o.clone()),
+            Loadable::Failed(e) => Err(e.clone()),
+            _ => return,
+        };
+        self.optimized.set(Loadable::Idle);
+        match result {
+            Ok(o) => {
+                let mut parts = Vec::new();
+                if o.backend_changed {
+                    parts.push(t("Switched to the backend that runs this file on the graphics card.").to_string());
+                }
+                // Dieselbe Datei über ein anderes Backend: der Chat bleibt offen.
+                self.model = o.model;
+                self.ctx_len = o.context_length.unwrap_or(0);
+                self.gpu = o.gpu;
+                parts.push(match o.context_length {
+                    Some(c) => f("Context set to {n} tokens.", &[("n", &short_tokens(c as u64))]),
+                    None => t("The context is left to the backend.").to_string(),
+                });
+                parts.push(
+                    match (o.plan.compute, o.gpu) {
+                        (Compute::Gpu, GpuMode::Max) => t("The whole model runs on the graphics card."),
+                        (Compute::Gpu, _) => t("As much of the model as fits runs on the graphics card, the rest on the CPU."),
+                        (Compute::Cpu, _) => t("The model runs on the CPU."),
+                    }
+                    .to_string(),
+                );
+                self.optimize_summary = Some(parts.join(" "));
+            }
+            Err(e) => self.optimize_summary = Some(e),
+        }
+    }
+
     pub fn ui(&mut self, ui: &mut Ui) {
         self.collect_finished_turn();
+        self.apply_optimized();
+        self.refresh_plan();
         let pal = Pal::of(ui);
         let full = ui.available_rect_before_wrap();
         let side_w = if self.side == Side::None { 0.0 } else { SIDE_W };
@@ -292,6 +368,12 @@ impl Workbench {
                     if let Some(q) = m.quantization.get() {
                         kit::chip(ui, q.clone());
                     }
+                }
+                // Die Ampel für die gewählten Einstellungen, schon vor der ersten Nachricht.
+                if let Some(p) = self.plan.lock().ready()
+                    && p.model == self.model
+                {
+                    Badge::new(t(p.report.verdict.label())).variant(soft(verdict_tone(p.report.verdict))).tooltip(plan_line(p)).show(ui);
                 }
             }
             None => {
@@ -565,9 +647,83 @@ impl Workbench {
         }
     }
 
+    /// Was die gewählten Einstellungen mit diesem Modell brauchen, und der Knopf, der sie optimiert.
+    fn resources(&mut self, ui: &mut Ui) {
+        if self.model.is_empty() {
+            return;
+        }
+        let plan = self.plan.get();
+        let busy = self.optimized.lock().is_loading();
+        let mut go = false;
+        kit::card(ui, |ui| {
+            Text::new(t("Resource use")).role(craft::theme::TypeRole::Heading).show(ui);
+            help(ui, t("What this model needs with the settings below, estimated before it is loaded."));
+            ui.add_space(kit::GAP / 2.0);
+            match &plan {
+                Loadable::Ready(p) => {
+                    let rep = &p.report;
+                    let (label, free) = match p.compute {
+                        Compute::Gpu => (t("Graphics memory"), p.free_bytes()),
+                        Compute::Cpu => (t("Main memory"), p.free_bytes()),
+                    };
+                    let (value, frac) = match (rep.total_bytes.get(), free.get()) {
+                        (Some(&need), Some(&free)) => (
+                            f("{need} of {free} free", &[("need", &human_bytes(need)), ("free", &human_bytes(free))]),
+                            Some(need as f32 / free.max(1) as f32),
+                        ),
+                        _ => (rep.total_bytes.show(|b| human_bytes(*b)), None),
+                    };
+                    kit::meter(ui, label, &value, frac);
+                    ui.add_space(kit::GAP / 2.0);
+                    ui.horizontal_wrapped(|ui| {
+                        Badge::new(t(rep.verdict.label())).variant(soft(verdict_tone(rep.verdict))).show(ui);
+                        kit::chip(
+                            ui,
+                            match p.compute {
+                                Compute::Gpu => t("runs on the graphics card"),
+                                Compute::Cpu => t("runs on the CPU"),
+                            },
+                        );
+                    });
+                    ui.add_space(kit::GAP / 2.0);
+                    part(ui, t("Model weights"), human_bytes(rep.weights_bytes));
+                    part(ui, t("Memory for the context"), rep.kv_cache_bytes.show(|b| human_bytes(*b)));
+                    part(ui, t("Working buffers"), rep.overhead_bytes.show(|b| human_bytes(*b)));
+                    if let Some(reason) = &rep.reason {
+                        help(ui, reason);
+                    }
+                    for n in &p.notes {
+                        help(ui, note_text(*n));
+                    }
+                }
+                Loadable::Failed(e) => {
+                    Notice::new(Tone::Warn, e.clone()).show(ui);
+                }
+                _ => {
+                    Spinner::new().show(ui);
+                }
+            }
+            ui.add_space(kit::GAP);
+            go = primary_icon(ui, "wand", t("Optimize for this computer"), !busy);
+            help(
+                ui,
+                t("Picks the settings that use your hardware best: the graphics card wherever possible, and the longest context that still fits."),
+            );
+            if let Some(summary) = &self.optimize_summary {
+                ui.add_space(kit::GAP / 2.0);
+                Notice::new(Tone::Info, summary.clone()).show(ui);
+            }
+        });
+        if go {
+            self.optimize();
+        }
+    }
+
     fn settings(&mut self, ui: &mut Ui) {
         Text::new(t("Settings")).role(craft::theme::TypeRole::Title).show(ui);
         Text::new(t("They apply from the next message on.")).role(craft::theme::TypeRole::Caption).shade(craft::ui::display::Shade::Muted).show(ui);
+        ui.add_space(kit::GAP);
+        self.resources(ui);
         ui.add_space(kit::GAP * 1.5);
 
         Text::new(t("System prompt")).role(craft::theme::TypeRole::Label).show(ui);
@@ -577,6 +733,12 @@ impl Workbench {
             .placeholder(t("e.g. “Answer briefly.”"))
             .sizing(Sizing::FillWidth)
             .show(ui);
+        help(
+            ui,
+            t(
+                "A standing instruction the model follows in every answer: its role, tone or language. Leave it empty for the model's normal behaviour.",
+            ),
+        );
         ui.add_space(kit::GAP * 1.5);
 
         Text::new(t("Answer style")).role(craft::theme::TypeRole::Label).show(ui);
@@ -593,6 +755,12 @@ impl Workbench {
                 Style::Custom => self.temperature,
             };
         }
+        help(
+            ui,
+            t(
+                "Precise suits facts and code: the model picks the most likely words. Creative suits ideas and stories: answers vary more and can stray.",
+            ),
+        );
         ui.add_space(kit::GAP / 2.0);
         ui.horizontal(|ui| {
             Text::new(t("Temperature")).role(craft::theme::TypeRole::Caption).shade(craft::ui::display::Shade::Muted).show(ui);
@@ -601,47 +769,60 @@ impl Workbench {
             });
         });
         Slider::new(Bind::bound(&mut self.temperature), 0.0..=2.0).sizing(Sizing::FillWidth).show(ui);
+        help(
+            ui,
+            t(
+                "The number behind the answer style: 0 always gives the same answer, higher values make it more varied. It does not change memory use or speed.",
+            ),
+        );
         ui.add_space(kit::GAP * 1.5);
 
         Text::new(t("Reasoning")).role(craft::theme::TypeRole::Label).show(ui);
         let think_entries = [Entry::new(Think::Auto, t("Automatic")), Entry::new(Think::On, t("On")), Entry::new(Think::Off, t("Off"))];
         Segmented::new(t("Reasoning"), Bind::bound(&mut self.think), &think_entries).show(ui);
+        help(
+            ui,
+            t(
+                "Some models think step by step before they answer. That often makes answers better and always makes them slower. Off answers at once; only models that can reason react to this.",
+            ),
+        );
         ui.add_space(kit::GAP * 1.5);
 
-        let id = ui.make_persistent_id("load-settings");
-        let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(self.ctx_len != 0 || self.gpu != GpuMode::Auto);
-        let b = Button::new(t("Loading and hardware"))
-            .icon(kit::icon(if open { "chevron_down" } else { "chevron_right" }))
-            .variant(craft::theme::variant::Variant::GHOST);
-        if b.show(ui).clicks > 0 {
-            open = !open;
-            ui.data_mut(|d| d.insert_temp(id, open));
+        Text::new(t("Context length")).role(craft::theme::TypeRole::Label).show(ui);
+        let ctx_entries: Vec<Entry<u32>> = CONTEXTS
+            .iter()
+            .map(|&c| Entry::new(c, if c == 0 { t("Default (usually 8K)").to_string() } else { f("{n} tokens", &[("n", &short_tokens(c as u64))]) }))
+            .collect();
+        // Ein optimierter Wert außerhalb der Liste (ein Modell mit kurzem Kontext) bleibt wählbar.
+        let mut ctx_entries = ctx_entries;
+        if !CONTEXTS.contains(&self.ctx_len) {
+            ctx_entries.push(Entry::new(self.ctx_len, f("{n} tokens", &[("n", &self.ctx_len.to_string())])));
         }
-        if open {
-            let ctx_entries: Vec<Entry<u32>> = CONTEXTS
-                .iter()
-                .map(|&c| {
-                    Entry::new(c, if c == 0 { t("the model's default").to_string() } else { f("{n} tokens", &[("n", &short_tokens(c as u64))]) })
-                })
-                .collect();
-            Text::new(t("Context length")).role(craft::theme::TypeRole::Label).show(ui);
-            Select::new(t("Context"), Bind::bound(&mut self.ctx_len), &ctx_entries).sizing(Sizing::FillWidth).show(ui);
-            ui.add_space(kit::GAP);
-            let gpu_entries = [
-                Entry::new(GpuMode::Auto, t("Automatic")),
-                Entry::new(GpuMode::Max, t("Everything on the GPU")),
-                Entry::new(GpuMode::Off, t("CPU only")),
-            ];
-            Text::new(t("Graphics card")).role(craft::theme::TypeRole::Label).show(ui);
-            Select::new(t("GPU"), Bind::bound(&mut self.gpu), &gpu_entries).sizing(Sizing::FillWidth).show(ui);
-            if self.model.starts_with("lmstudio/") && (self.ctx_len != 0 || self.gpu != GpuMode::Auto) {
-                ui.add_space(kit::GAP / 2.0);
-                Notice::new(Tone::Warn, t("LM Studio takes context and GPU only when it loads a model; the request will be refused.")).show(ui);
-            }
-            if self.model.starts_with("llmcraft/") && self.gpu == GpuMode::Max {
-                ui.add_space(kit::GAP / 2.0);
-                Notice::new(Tone::Info, t("The built-in engine computes on the CPU for now.")).show(ui);
-            }
+        Select::new(t("Context"), Bind::bound(&mut self.ctx_len), &ctx_entries).sizing(Sizing::FillWidth).show(ui);
+        help(
+            ui,
+            t(
+                "How much text the model can keep in view at once: the chat so far plus its answer. A token is about three quarters of a word. Longer needs more memory and makes long chats slower; the model reloads when you change it.",
+            ),
+        );
+        ui.add_space(kit::GAP * 1.5);
+
+        Text::new(t("Graphics card")).role(craft::theme::TypeRole::Label).show(ui);
+        let gpu_entries = [
+            Entry::new(GpuMode::Auto, t("Automatic")),
+            Entry::new(GpuMode::Max, t("Everything on the GPU")),
+            Entry::new(GpuMode::Off, t("CPU only")),
+        ];
+        Select::new(t("GPU"), Bind::bound(&mut self.gpu), &gpu_entries).sizing(Sizing::FillWidth).show(ui);
+        help(
+            ui,
+            t(
+                "The graphics card computes answers many times faster than the CPU. Automatic lets the backend decide how much of the model goes there. Everything on the GPU is fastest when the model fits into graphics memory. CPU only keeps the graphics card free for other programs.",
+            ),
+        );
+        if self.model.starts_with("lmstudio/") && (self.ctx_len != 0 || self.gpu != GpuMode::Auto) {
+            ui.add_space(kit::GAP / 2.0);
+            Notice::new(Tone::Warn, t("LM Studio takes context and GPU only when it loads a model; the request will be refused.")).show(ui);
         }
     }
 
@@ -1086,4 +1267,56 @@ fn metrics_line(m: &Metrics) -> String {
         parts.push(f("total {n} s", &[("n", &seconds(*v))]));
     }
     parts.join(" · ")
+}
+
+/// Eine Erklärung unter einer Einstellung.
+fn help(ui: &mut Ui, text: &str) {
+    Text::new(text.to_string()).role(craft::theme::TypeRole::Caption).shade(craft::ui::display::Shade::Muted).show(ui);
+}
+
+/// Ein Posten der Speicherrechnung: links, was es ist, rechts, wie viel.
+fn part(ui: &mut Ui, label: &str, value: String) {
+    ui.horizontal(|ui| {
+        Text::new(label.to_string()).role(craft::theme::TypeRole::Caption).shade(craft::ui::display::Shade::Muted).show(ui);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            Text::new(value).role(craft::theme::TypeRole::Caption).show(ui);
+        });
+    });
+}
+
+fn verdict_tone(v: Verdict) -> Tone {
+    match v {
+        Verdict::Fits => Tone::Good,
+        Verdict::Tight | Verdict::PartialCpu => Tone::Warn,
+        Verdict::TooLarge => Tone::Bad,
+        Verdict::NotEstimable => Tone::Neutral,
+    }
+}
+
+/// Die Vorschau in einem Satz, für den Tooltip der Ampel.
+fn plan_line(p: &LoadPlan) -> String {
+    let place = match p.compute {
+        Compute::Gpu => t("graphics memory"),
+        Compute::Cpu => t("main memory"),
+    };
+    f(
+        "Needs {need} of {free} free {place}. Details under Settings.",
+        &[("need", &p.report.total_bytes.show(|b| human_bytes(*b))), ("free", &p.free_bytes().show(|b| human_bytes(*b))), ("place", place)],
+    )
+}
+
+/// Ein Hinweis zu einer Vorschau, als Satz.
+fn note_text(n: PlanNote) -> &'static str {
+    match n {
+        PlanNote::NoGpuFound => t("No graphics card was found, so the model computes on the CPU."),
+        PlanNote::BuiltInEngineIsCpuOnly => {
+            t("The built-in engine computes on the CPU. The graphics card is used by llama-server, Ollama and LM Studio.")
+        }
+        PlanNote::SameModelOnGpuAvailable => t("The same file can run on the graphics card through llama-server. “Optimize” switches to it."),
+        PlanNote::GpuBackendMissing => t("To use the graphics card, install llama-server; System says where to put it."),
+        PlanNote::GpuTurnedOff => t("The graphics card is switched off in the settings, so the model computes on the CPU."),
+        PlanNote::SettingsOnlyApplyOnLoad => t("LM Studio takes context and GPU only when it loads a model; set them there."),
+        PlanNote::SizeOnlyEstimate => t("This backend does not expose the model file, so only its size is known and the total cannot be estimated."),
+        PlanNote::ContextAboveModelMaximum => t("The context is longer than the model supports."),
+    }
 }

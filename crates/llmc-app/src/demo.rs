@@ -181,6 +181,7 @@ pub fn scene(view: &mut View, chat: &mut Workbench, discover: &mut Discover) {
                 summary_error: None,
                 context_length: llmc_engine::DEFAULT_CONTEXT,
                 kv_type: KvType::default(),
+                compute: llmc_commands::Compute::Gpu,
                 hardware: HwSnapshot {
                     gpu: Some("AMD Radeon RX 7800 XT".into()),
                     vram_total: Fact::known(16 * GIB),

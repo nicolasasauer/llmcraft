@@ -14,8 +14,10 @@ use craft::ui::notices::Notice;
 use craft::ui::pickers::Select;
 use craft::ui::text::TextField;
 use egui::Ui;
-use llmc_commands::fit::estimate;
-use llmc_commands::{FileRow, FilesArgs, HwSnapshot, Progress as CmdProgress, PullArgs, RepoFiles, SearchArgs};
+use llmc_commands::fit::estimate_on;
+use llmc_commands::{
+    Compute, FileRow, FilesArgs, HwSnapshot, Progress as CmdProgress, PullArgs, RepoFiles, SearchArgs, StarterClass, StarterEntry, Starters,
+};
 use llmc_core::human_bytes;
 use llmc_hub::RepoHit;
 use llmc_hw::{FitReport, Verdict};
@@ -49,10 +51,14 @@ pub struct Discover {
     pub(crate) files: Shared<Loadable<RepoFiles>>,
     ctx_len: u32,
     pub(crate) downloads: Shared<Vec<Download>>,
+    /// Die Modelle für den Einstieg, bewertet für diesen Rechner (`hub.starters`).
+    starters: Shared<Loadable<Starters>>,
 }
 
 /// Kontextlängen zur Auswahl, in Tokens.
 const CONTEXTS: [u32; 6] = [2048, 4096, 8192, 16384, 32768, 65536];
+/// Platz für den Knopf rechts in der Karte eines Starter-Modells.
+const STARTER_ACTION_W: f32 = 130.0;
 /// Abstand zwischen den Zeilen einer Liste in einer Karte.
 const ROW_GAP: f32 = 2.0;
 const SUGGESTIONS: [&str; 6] = ["qwen3", "gemma-3", "llama-3.2", "mistral", "phi-4", "deepseek-r1"];
@@ -66,6 +72,7 @@ impl Discover {
             files: Shared::default(),
             ctx_len: llmc_engine::DEFAULT_CONTEXT,
             downloads: Shared::default(),
+            starters: Shared::default(),
         }
     }
 
@@ -138,17 +145,7 @@ impl Discover {
 
         let results = self.results.get();
         match results {
-            Loadable::Idle => {
-                kit::empty_state(
-                    ui,
-                    "search",
-                    t("What would you like to try?"),
-                    t(
-                        "Search for a model. LLM Craft shows for every file whether it fits your graphics memory, and recommends the best quantization for your hardware.",
-                    ),
-                    |_| {},
-                );
-            }
+            Loadable::Idle => self.starters_ui(ui),
             Loadable::Loading => {
                 ui.vertical_centered(|ui| {
                     ui.add_space(40.0);
@@ -241,6 +238,10 @@ impl Discover {
                                 })
                                 .shade(craft::ui::display::Shade::Muted)
                                 .show(ui);
+                                Text::new(compute_hint(rf.compute, hw.gpu.is_some()))
+                                    .role(craft::theme::TypeRole::Caption)
+                                    .shade(craft::ui::display::Shade::Muted)
+                                    .show(ui);
                             });
                         });
                     });
@@ -252,7 +253,7 @@ impl Discover {
                         .iter()
                         .map(|v| {
                             let rep = match (&v.auxiliary, &rf.summary) {
-                                (None, Some(s)) => Some(estimate(s, v.size_bytes, self.ctx_len, rf.kv_type, hw)),
+                                (None, Some(s)) => Some(estimate_on(rf.compute, s, v.size_bytes, self.ctx_len, rf.kv_type, hw)),
                                 _ => None,
                             };
                             (v, rep)
@@ -354,13 +355,81 @@ impl Discover {
         self.core.load(&self.files, move |cmd| async move { llmc_commands::files(&cmd, FilesArgs { repo, context_length, kv: None }).await });
     }
 
-    /// `hub.pull`, mit Fortschritt.
+    /// Die Modelle für den Einstieg: eine Karte je Modell, eines davon empfohlen.
+    fn starters_ui(&mut self, ui: &mut Ui) {
+        if self.starters.lock().is_idle() && !self.core.demo {
+            self.core.load(&self.starters, |cmd| async move { llmc_commands::starters(&cmd, Default::default()).await });
+        }
+        let starters = self.starters.get();
+        let Loadable::Ready(s) = starters else {
+            if let Loadable::Failed(e) = starters {
+                Notice::new(Tone::Warn, e).show(ui);
+            }
+            kit::empty_state(
+                ui,
+                "search",
+                t("What would you like to try?"),
+                t("Search for a model. LLM Craft shows for every file whether it fits this computer."),
+                |_| {},
+            );
+            return;
+        };
+        kit::section_title(ui, t("Good models to start with"));
+        Text::new(compute_hint(s.compute, s.hardware.gpu.is_some())).shade(craft::ui::display::Shade::Muted).show(ui);
+        ui.add_space(kit::GAP);
+        let mut pull: Option<StarterEntry> = None;
+        for (i, e) in s.models.iter().enumerate() {
+            kit::card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let w = (ui.available_width() - STARTER_ACTION_W).max(STARTER_ACTION_W);
+                    ui.allocate_ui_with_layout(egui::vec2(w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                        ui.set_width(w);
+                        ui.horizontal_wrapped(|ui| {
+                            Text::new(e.starter.name).role(craft::theme::TypeRole::BodyStrong).show(ui);
+                            Badge::new(t(e.verdict.label())).variant(soft(verdict_tone(e.verdict))).show(ui);
+                            if e.recommended {
+                                Badge::new(t("Recommended"))
+                                    .variant(craft::theme::variant::Variant::look(craft::theme::variant::Emphasis::Solid, Tone::Accent))
+                                    .tooltip(t("The best of these that runs well on this computer"))
+                                    .show(ui);
+                            }
+                        });
+                        Text::new(class_text(e.starter.class)).shade(craft::ui::display::Shade::Muted).show(ui);
+                        let facts = f(
+                            "about {size} to download · {licence}",
+                            &[("size", &human_bytes(e.starter.approx_bytes)), ("licence", e.starter.license)],
+                        );
+                        Text::new(facts).role(craft::theme::TypeRole::Caption).shade(craft::ui::display::Shade::Faint).show(ui);
+                    });
+                    ui.push_id(("starter", i), |ui| {
+                        let b = Button::new(t("Download")).icon(kit::icon("arrow_down"));
+                        let b = if e.recommended { b.variant(craft::theme::variant::Variant::PRIMARY) } else { b };
+                        if b.show(ui).clicks > 0 {
+                            pull = Some(e.clone());
+                        }
+                    });
+                });
+            });
+            ui.add_space(kit::GAP / 2.0);
+        }
+        if let Some(e) = pull {
+            let args = PullArgs { repo: e.starter.repo.to_string(), quant: Some(e.starter.quant.to_string()), file: None, force: true };
+            self.pull(e.starter.name.to_string(), e.starter.approx_bytes, args);
+        }
+    }
+
+    /// Lädt die Datei einer Variante.
     fn download(&mut self, repo: String, v: FileRow) {
         let Some(file) = v.files.first().cloned() else { return };
         let label = file.rsplit('/').next().unwrap_or(&file).to_string();
+        self.pull(label, v.size_bytes, PullArgs { repo, quant: None, file: Some(file), force: true });
+    }
+
+    /// `hub.pull`, mit Fortschritt. `total` ist die erwartete Größe, bis der Download die genaue meldet.
+    fn pull(&mut self, label: String, total: u64, args: PullArgs) {
         let index = {
             let mut list = self.downloads.lock();
-            list.push(Download { label, have: 0, total: v.size_bytes, state: DlState::Running });
+            list.push(Download { label, have: 0, total, state: DlState::Running });
             list.len() - 1
         };
         let (downloads, ctx, core) = (self.downloads.clone(), self.core.ctx.clone(), self.core.clone());
@@ -375,8 +444,13 @@ impl Discover {
         self.core.rt.spawn(async move {
             let mut last = Instant::now();
             while let Some(p) = rx.recv().await {
-                if let CmdProgress::Bytes { done, .. } = p {
-                    update(&progress_list, &|d| d.have = done);
+                if let CmdProgress::Bytes { done, total, .. } = p {
+                    update(&progress_list, &|d| {
+                        d.have = done;
+                        if let Some(&exact) = total.get() {
+                            d.total = exact;
+                        }
+                    });
                     if last.elapsed() >= PROGRESS_EVERY {
                         last = Instant::now();
                         progress_ctx.request_repaint();
@@ -386,7 +460,7 @@ impl Discover {
         });
         self.core.rt.spawn(async move {
             // Die Ampel hat der Nutzer in der Liste gesehen; der Klick auf „Laden“ ist die Entscheidung.
-            let result = llmc_commands::pull(&cmd, PullArgs { repo, quant: None, file: Some(file), force: true }).await;
+            let result = llmc_commands::pull(&cmd, args).await;
             drop(cmd);
             match result {
                 Ok(r) => {
@@ -510,5 +584,26 @@ fn verdict_tone(v: Verdict) -> Tone {
         Verdict::Tight | Verdict::PartialCpu => Tone::Warn,
         Verdict::TooLarge => Tone::Bad,
         Verdict::NotEstimable => Tone::Neutral,
+    }
+}
+
+/// Wofür ein Starter-Modell gut ist, in einem Satz.
+fn class_text(c: StarterClass) -> &'static str {
+    match c {
+        StarterClass::Fast => t("Small and quick, also on a laptop without a graphics card. Good for short questions and simple texts."),
+        StarterClass::Balanced => t("A good middle: clearly better answers and it can think step by step, still modest in memory."),
+        StarterClass::Strong => t("Better answers and reasoning, for a graphics card with 8 GB or more."),
+        StarterClass::Strongest => t("The best answers of this list, for a graphics card with 12 GB or more."),
+    }
+}
+
+/// Wogegen die Ampel rechnet, und warum.
+fn compute_hint(compute: Compute, has_gpu: bool) -> &'static str {
+    match (compute, has_gpu) {
+        (Compute::Gpu, _) => t("Checked against your graphics memory: llama-server runs downloaded models on the graphics card."),
+        (Compute::Cpu, true) => t(
+            "Checked against your main memory: the built-in engine computes on the CPU. Install llama-server (see System) to use the graphics card.",
+        ),
+        (Compute::Cpu, false) => t("Checked against your main memory: no graphics card was found, so models compute on the CPU."),
     }
 }

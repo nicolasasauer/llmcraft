@@ -4099,6 +4099,7 @@ version = "0.1.0"
 dependencies = [
  "craft-mcp-server",
  "llmc-commands",
+ "llmc-core",
  "serde_json",
  "tokio",
  "tokio-util",

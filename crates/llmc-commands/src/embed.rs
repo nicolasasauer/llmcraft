@@ -18,6 +18,9 @@ pub struct EmbedArgs {
     pub context_length: Option<u32>,
     #[serde(default)]
     pub gpu: GpuMode,
+    /// Haltedauer des Modells in Sekunden nach der Anfrage.
+    #[serde(default)]
+    pub keep_alive: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -41,7 +44,7 @@ pub async fn embed(ctx: &Ctx, args: EmbedArgs) -> Result<EmbedResult, CmdError> 
     let req = EmbedRequest {
         model: model.id.clone(),
         input: args.input,
-        load: LoadOptions { context_length: args.context_length, gpu: args.gpu },
+        load: LoadOptions { context_length: args.context_length, gpu: args.gpu, keep_alive: args.keep_alive },
     };
     let out = ctx.engine.embed(&model, req).await.map_err(|e| match e {
         EmbedError::Unsupported(m) => CmdError::new(ErrorKind::Unsupported, m),
@@ -74,6 +77,7 @@ command!(
             },
             "context_length": schema::integer("Kontextlänge in Tokens (wirkt beim Laden)", 16, 1_048_576),
             "gpu": schema::one_of("GPU-Anteil", &["auto", "max", "off"]),
+            "keep_alive": schema::integer("Haltedauer des Modells in Sekunden nach der Anfrage (0 = gleich entladen)", 0, llmc_core::MAX_KEEP_ALIVE_SECS as u64),
         }),
         &["model", "input"]
     ),

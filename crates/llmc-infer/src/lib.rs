@@ -15,6 +15,7 @@ pub mod sampler;
 pub mod session;
 pub mod template;
 pub mod tokenizer;
+pub mod tools;
 mod unicode_tables;
 
 pub use embed::{Embedding, Pooling};
@@ -23,6 +24,7 @@ pub use sampler::{Sampler, SamplerConfig};
 pub use session::{GenEvent, GenerateParams, Session, Stats, StopReason};
 pub use template::{ChatTemplate, Family, Msg, Role};
 pub use tokenizer::{Segment, Tokenizer};
+pub use tools::{CallMsg, Tool, ToolFormat};
 
 pub use quant::{kernel, Kernel};
 

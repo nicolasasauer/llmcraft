@@ -11,20 +11,28 @@
 //!   bringen, den lokalen Server anzusprechen und die Antworten zu lesen.
 //! * Parameter, die das Ergebnis ändern würden und nicht unterstützt sind,
 //!   werden mit `400` und Grund abgelehnt (`n > 1`, `tools`, `logprobs`,
-//!   `response_format` außer Text). `stop` wird unterstützt. Reine
-//!   Feineinstellungen und unbekannte Zusatzfelder werden toleriert.
+//!   `response_format` außer Text, `frequency_penalty` und
+//!   `presence_penalty` ungleich 0). `stop` wird unterstützt, ebenso die
+//!   Zusatzfelder `top_k`, `min_p`, `repeat_penalty` (oder
+//!   `repetition_penalty` wie bei vLLM) und `repeat_last_n` wie bei
+//!   llama-server. Werte außerhalb ihrer Grenzen ergeben `400`. Unbekannte
+//!   Zusatzfelder werden toleriert.
 //! * Denkschritte kommen getrennt als `reasoning_content`.
+//! * Zusatzfeld `keep_alive` (Sekunden oder `30s`/`5m`/`2h`, höchstens ein
+//!   Tag) wie bei Ollama: so lange bleibt das Modell nach der Antwort geladen.
+//!   `/v1/models` zeigt je Modell, ob es geladen ist, mit Kontext,
+//!   Restlaufzeit und ob es angeheftet ist.
 //! * `/v1/embeddings` nimmt `input` als Text oder Liste von Texten und liefert
 //!   `float` oder `base64` (f32, Little Endian). Token-Listen als `input` und
-//!   `dimensions` werden mit `400` abgelehnt.
+//!   `dimensions` werden mit `400` abgelehnt; `keep_alive` gilt wie oben.
 //! * Trennt der Client die Verbindung, endet die Rechnung (mit und ohne Stream).
 
 use crate::ui;
 use anyhow::{bail, Context, Result};
 use clap::Args;
 use futures_util::StreamExt;
-use llmc_core::{ChatMessage, ChatRequest, Event, LoadOptions, Role, Sampling};
-use llmc_engine::{EmbedError, EmbedRequest, Embeddings, Engine};
+use llmc_core::{parse_keep_alive, ChatMessage, ChatRequest, Event, LoadOptions, Role, Sampling};
+use llmc_engine::{EmbedError, EmbedRequest, Embeddings, Engine, ModelEntry, ModelState};
 use serde_json::{json, Value};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -229,17 +237,39 @@ async fn handle(mut s: TcpStream, state: Arc<State>) -> Result<()> {
         ("GET", "/health") => respond(&mut s, 200, &json!({"status": "ok"})).await,
         ("GET", "/v1/models") => {
             let list = state.engine.list().await;
-            let data: Vec<Value> = list
-                .models
-                .iter()
-                .map(|m| json!({"id": m.full_name(), "object": "model", "created": 0, "owned_by": m.backend}))
-                .collect();
+            let data: Vec<Value> = list.models.iter().map(model_json).collect();
             respond(&mut s, 200, &json!({"object": "list", "data": data})).await
         }
         ("POST", "/v1/chat/completions") => chat(&mut s, &state, &req.body).await,
         ("POST", "/v1/embeddings") => embeddings(&mut s, &state, &req.body).await,
         (_, "/v1/models" | "/v1/chat/completions" | "/v1/embeddings") => respond(&mut s, 405, &error("Methode nicht erlaubt", "invalid_request_error")).await,
         _ => respond(&mut s, 404, &error(format!("unbekannter Pfad {path}"), "invalid_request_error")).await,
+    }
+}
+
+/// Ein Eintrag für `/v1/models`: die OpenAI-Felder und dazu der Ladezustand.
+/// Unbekannte Werte stehen als `null`; den Grund nennt `models.list`.
+fn model_json(m: &ModelEntry) -> Value {
+    let loaded = m.state == ModelState::Loaded;
+    json!({
+        "id": m.full_name(),
+        "object": "model",
+        "created": 0,
+        "owned_by": m.backend,
+        "state": if loaded { "loaded" } else { "not_loaded" },
+        "context_length": m.context_length.get(),
+        "pinned": if loaded { m.pinned.get().copied() } else { Some(false) },
+        "keep_alive_remaining_s": if loaded { m.keep_alive_remaining_s.get().copied() } else { None },
+    })
+}
+
+/// Liest `keep_alive`: Zahl (Sekunden) oder Text mit Einheit.
+fn parse_keep_alive_field(v: &Value) -> Result<Option<u32>, String> {
+    match v {
+        Value::Null => Ok(None),
+        Value::Number(n) => parse_keep_alive(&n.to_string()).map(Some),
+        Value::String(s) => parse_keep_alive(s).map(Some),
+        _ => Err("keep_alive muss eine Zahl (Sekunden) oder ein Text wie \"5m\" sein".into()),
     }
 }
 
@@ -301,23 +331,81 @@ fn parse_chat(body: &[u8], ctx: Option<u32>) -> Result<(String, ChatRequest, boo
         };
         messages.push(ChatMessage::new(role, content));
     }
-    let f = |k: &str| v[k].as_f64().map(|x| x as f32);
+    let sampling = parse_sampling(&v, stop)?;
     let max_tokens = v["max_completion_tokens"].as_u64().or_else(|| v["max_tokens"].as_u64()).map(|n| n as u32);
     let think = match v["reasoning_effort"].as_str() {
         Some("none") => Some(false),
         Some(_) => Some(true),
         None => v["chat_template_kwargs"]["enable_thinking"].as_bool(),
     };
+    let keep_alive = parse_keep_alive_field(&v["keep_alive"])?;
     let stream = v["stream"].as_bool().unwrap_or(false);
     let include_usage = v["stream_options"]["include_usage"].as_bool().unwrap_or(false);
     let req = ChatRequest {
         model: String::new(),
         messages,
-        sampling: Sampling { temperature: f("temperature"), top_p: f("top_p"), max_tokens, seed: v["seed"].as_u64(), stop },
-        load: LoadOptions { context_length: ctx, ..Default::default() },
+        sampling: Sampling { max_tokens, ..sampling },
+        load: LoadOptions { context_length: ctx, keep_alive, ..Default::default() },
         think,
+        // `tools` wird oben noch mit 400 abgelehnt (Schritt 2 in KONZEPT 7.7).
+        tools: Vec::new(),
     };
+    req.sampling.validate()?;
     Ok((model, req, stream, include_usage))
+}
+
+/// Zahlfeld: fehlt oder `null` heißt nicht gesetzt, alles andere außer einer
+/// Zahl ist ein Fehler.
+fn num(v: &Value, k: &str) -> Result<Option<f64>, String> {
+    match &v[k] {
+        Value::Null => Ok(None),
+        x => x.as_f64().map(Some).ok_or_else(|| format!("{k} muss eine Zahl sein")),
+    }
+}
+
+/// Ganzzahlfeld ≥ 0. `min` erlaubt Sonderwerte darunter (vLLM: `top_k = -1` = aus).
+fn int(v: &Value, k: &str, min: i64) -> Result<Option<i64>, String> {
+    match &v[k] {
+        Value::Null => Ok(None),
+        x => match x.as_i64() {
+            Some(n) if n >= min && n <= u32::MAX as i64 => Ok(Some(n)),
+            _ => Err(format!("{k} muss eine ganze Zahl ≥ {} sein", min.max(0))),
+        },
+    }
+}
+
+/// Sampling-Felder einer OpenAI-Anfrage samt Zusatzfeldern von llama-server
+/// und vLLM. `max_tokens` setzt und die Grenzen prüft der Aufrufer.
+fn parse_sampling(v: &Value, stop: Vec<String>) -> Result<Sampling, String> {
+    // Die eigene Engine kennt keine Strafen nach OpenAI-Art. 0 heißt „aus“ und
+    // ist deshalb immer erlaubt; viele Clients schicken das ungefragt mit.
+    for k in ["frequency_penalty", "presence_penalty"] {
+        if num(v, k)?.is_some_and(|x| x != 0.0) {
+            return Err(format!("{k} wird nicht unterstützt (nur 0); stattdessen repeat_penalty nutzen"));
+        }
+    }
+    let f = |k: &str| num(v, k).map(|x| x.map(|x| x as f32));
+    let repeat_penalty = match (f("repeat_penalty")?, f("repetition_penalty")?) {
+        (Some(a), Some(b)) if a != b => return Err("repeat_penalty und repetition_penalty widersprechen sich".into()),
+        (a, b) => a.or(b),
+    };
+    let top_k = int(v, "top_k", -1)?.map(|k| k.max(0) as u32);
+    let seed = match &v["seed"] {
+        Value::Null => None,
+        x => Some(x.as_u64().ok_or("seed muss eine ganze Zahl ≥ 0 sein")?),
+    };
+    let s = Sampling {
+        temperature: f("temperature")?,
+        top_p: f("top_p")?,
+        top_k,
+        min_p: f("min_p")?,
+        repeat_penalty,
+        repeat_last_n: int(v, "repeat_last_n", 0)?.map(|n| n as u32),
+        max_tokens: None,
+        seed,
+        stop,
+    };
+    Ok(s)
 }
 
 async fn chat(s: &mut TcpStream, state: &State, body: &[u8]) -> Result<()> {
@@ -371,7 +459,8 @@ async fn chat(s: &mut TcpStream, state: &State, body: &[u8]) -> Result<()> {
                     sse(s, &error(message, "server_error")).await?;
                     break;
                 }
-                Event::Status { .. } => None,
+                // Ohne Tools in der Anfrage ruft kein Backend welche auf.
+                Event::Status { .. } | Event::ToolCall { .. } | Event::ToolResult { .. } | Event::ApprovalNeeded { .. } => None,
             };
             if let Some(mut delta) = out {
                 if !sent_role {
@@ -474,7 +563,9 @@ fn parse_embeddings(body: &[u8], ctx: Option<u32>) -> Result<(String, EmbedReque
     if !v["dimensions"].is_null() {
         return Err("dimensions wird nicht unterstützt; die Breite gibt das Modell vor".into());
     }
-    let req = EmbedRequest { model: String::new(), input, load: LoadOptions { context_length: ctx, ..Default::default() } };
+    let keep_alive = parse_keep_alive_field(&v["keep_alive"])?;
+    let req =
+        EmbedRequest { model: String::new(), input, load: LoadOptions { context_length: ctx, keep_alive, ..Default::default() } };
     Ok((model, req, encoding))
 }
 
@@ -538,6 +629,61 @@ mod tests {
     use llmc_core::Fact;
     use llmc_engine::{EmbedMetrics, Embeddings};
 
+    fn body(extra: &str) -> String {
+        format!(r#"{{"model":"m","messages":[]{extra}}}"#)
+    }
+
+    #[test]
+    fn sampling_extra_fields() {
+        let (_, r, _, _) = parse_chat(
+            body(r#","temperature":0.7,"top_k":20,"min_p":0.05,"repeat_penalty":1.1,"repeat_last_n":128,"frequency_penalty":0,"presence_penalty":0.0,"seed":3"#).as_bytes(),
+            None,
+        )
+        .unwrap();
+        let s = r.sampling;
+        assert_eq!((s.temperature, s.top_k, s.min_p), (Some(0.7), Some(20), Some(0.05)));
+        assert_eq!((s.repeat_penalty, s.repeat_last_n, s.seed), (Some(1.1), Some(128), Some(3)));
+        // vLLM-Schreibweisen
+        let (_, r, _, _) = parse_chat(body(r#","top_k":-1,"repetition_penalty":1.2,"top_p":null"#).as_bytes(), None).unwrap();
+        assert_eq!((r.sampling.top_k, r.sampling.repeat_penalty, r.sampling.top_p), (Some(0), Some(1.2), None));
+    }
+
+    #[test]
+    fn sampling_rejections() {
+        for (extra, word) in [
+            (r#","frequency_penalty":0.5"#, "frequency_penalty"),
+            (r#","presence_penalty":-1"#, "presence_penalty"),
+            (r#","temperature":-1"#, "temperature"),
+            (r#","temperature":"heiß""#, "temperature"),
+            (r#","top_p":1.5"#, "top_p"),
+            (r#","top_k":-2"#, "top_k"),
+            (r#","top_k":2.5"#, "top_k"),
+            (r#","min_p":2"#, "min_p"),
+            (r#","repeat_penalty":0"#, "repeat_penalty"),
+            (r#","repeat_penalty":1.1,"repetition_penalty":1.3"#, "widersprechen"),
+            (r#","repeat_last_n":-1"#, "repeat_last_n"),
+            (r#","seed":-5"#, "seed"),
+            (r#","max_tokens":0"#, "max_tokens"),
+        ] {
+            let e = parse_chat(body(extra).as_bytes(), None).unwrap_err();
+            assert!(e.contains(word), "{extra}: {e}");
+        }
+    }
+
+    #[test]
+    fn keep_alive_is_an_accepted_extra_field() {
+        let base = |extra: &str| format!(r#"{{"model":"m","messages":[]{extra}}}"#);
+        let (_, r, _, _) = parse_chat(base(r#","keep_alive":600"#).as_bytes(), None).unwrap();
+        assert_eq!(r.load.keep_alive, Some(600));
+        let (_, r, _, _) = parse_chat(base(r#","keep_alive":"5m""#).as_bytes(), None).unwrap();
+        assert_eq!(r.load.keep_alive, Some(300));
+        let (_, r, _, _) = parse_chat(base("").as_bytes(), None).unwrap();
+        assert_eq!(r.load.keep_alive, None);
+        assert!(parse_chat(base(r#","keep_alive":-1"#).as_bytes(), None).unwrap_err().contains("anheften"));
+        assert!(parse_chat(base(r#","keep_alive":"3d""#).as_bytes(), None).is_err());
+        assert!(parse_chat(base(r#","keep_alive":999999"#).as_bytes(), None).unwrap_err().contains("höchstens"));
+    }
+
     #[test]
     fn host_header_must_be_local() {
         for ok in ["localhost", "localhost:11500", "LOCALHOST:1", "127.0.0.1", "127.0.0.1:11500", "[::1]", "[::1]:11500", "127.1.2.3:80"] {
@@ -575,6 +721,8 @@ mod tests {
         let (_, r, enc) =
             parse_embeddings(br#"{"model":"m","input":["a","b"],"encoding_format":"base64","user":"x"}"#, None).unwrap();
         assert_eq!((r.input.len(), enc), (2, Encoding::Base64));
+        let (_, r, _) = parse_embeddings(br#"{"model":"m","input":"a","keep_alive":"5m"}"#, None).unwrap();
+        assert_eq!(r.load.keep_alive, Some(300));
         for (body, why) in [
             (r#"{"input":"a"}"#, "model fehlt"),
             (r#"{"model":"m"}"#, "input fehlt"),

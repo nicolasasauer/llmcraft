@@ -3,7 +3,21 @@
 use crate::ui;
 use anyhow::Result;
 use llmc_core::human_bytes;
-use llmc_engine::{Engine, ModelState};
+use llmc_engine::{Engine, ModelEntry, ModelState};
+
+/// Wie lange ein geladenes Modell noch bleibt: angeheftet oder Restlaufzeit.
+fn hold(m: &ModelEntry) -> String {
+    if m.state != ModelState::Loaded {
+        return String::new();
+    }
+    if m.pinned.get() == Some(&true) {
+        return "angeheftet".into();
+    }
+    match m.keep_alive_remaining_s.get() {
+        Some(s) => format!("noch {}:{:02}", s / 60, s % 60),
+        None => "—".into(),
+    }
+}
 
 pub async fn run(backend: Option<String>, json: bool) -> Result<i32> {
     let engine = Engine::with_defaults();
@@ -32,6 +46,7 @@ pub async fn run(backend: Option<String>, json: bool) -> Result<i32> {
                     }
                     tags.join(" ")
                 },
+                hold(m),
                 m.parameter_size.show(|s| s.clone()),
                 m.quantization.show(|s| s.clone()),
                 m.disk_bytes.show(|b| human_bytes(*b)),
@@ -43,7 +58,7 @@ pub async fn run(backend: Option<String>, json: bool) -> Result<i32> {
     if rows.is_empty() {
         println!("Keine Modelle gefunden.");
     } else {
-        ui::table(&["Modell", "", "Größe", "Quant", "Datei", "Kontext", "Architektur"], &rows);
+        ui::table(&["Modell", "", "Hält", "Größe", "Quant", "Datei", "Kontext", "Architektur"], &rows);
     }
     for (b, e) in &list.errors {
         println!("{}", ui::yellow(&format!("{b} nicht erreichbar: {e}")));

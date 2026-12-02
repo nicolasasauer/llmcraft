@@ -6,6 +6,7 @@ use crate::model::{KvCache, Model};
 use crate::sampler::{Sampler, SamplerConfig};
 use crate::template::{ChatTemplate, Msg};
 use crate::tokenizer::{Segment, Tokenizer};
+use crate::tools::{Tool, ToolParser};
 use std::path::Path;
 use std::time::Instant;
 
@@ -27,6 +28,9 @@ pub struct GenerateParams {
     /// Texte, bei denen die Antwort endet (der Text selbst wird nicht ausgegeben).
     /// Gilt für die Antwort, nicht für Denkschritte.
     pub stop: Vec<String>,
+    /// Tools, die das Modell aufrufen darf. Aufrufe kommen als
+    /// [`GenEvent::ToolCall`] statt als Text.
+    pub tools: Vec<Tool>,
 }
 
 /// Was während der Antwort passiert.
@@ -39,6 +43,8 @@ pub enum GenEvent {
     PromptDone,
     Reasoning(String),
     Content(String),
+    /// Das Modell ruft ein Tool auf; `arguments` ist JSON-Text.
+    ToolCall { name: String, arguments: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,8 +159,9 @@ impl Session {
     /// Antwortet auf den Verlauf. `on` bekommt die Ereignisse; gibt es
     /// `false` zurück, endet die Antwort.
     pub fn chat(&mut self, msgs: &[Msg], params: &GenerateParams, mut on: impl FnMut(GenEvent) -> bool) -> Result<Stats, String> {
-        let (tokens, in_thinking) = self.prompt_tokens(msgs, params.think);
-        self.generate(&tokens, in_thinking, params, &mut on)
+        let prompt = self.template.render_tools(msgs, params.think, &params.tools)?;
+        let tokens = self.tokenizer.encode(&prompt.segments(), true);
+        self.generate(&tokens, prompt.in_thinking, params, &mut on)
     }
 
     /// Erzeugt Text nach einer fertigen Tokenfolge.
@@ -223,6 +230,7 @@ impl Session {
         let mut sampler = Sampler::new(params.sampler.clone());
         let mut text = TextStream::new(in_thinking);
         let mut stops = StopFilter::new(&params.stop);
+        let mut calls = ToolParser::new(if params.tools.is_empty() { None } else { self.template.tool_format });
         let mut history: Vec<u32> = prompt.to_vec();
         let max = params.max_tokens.unwrap_or(usize::MAX);
         let t1 = Instant::now();
@@ -235,7 +243,7 @@ impl Session {
             produced += 1;
             history.push(tok);
             if !self.tokenizer.is_control(tok) {
-                for ev in text.push(&self.tokenizer.token_bytes(tok)) {
+                for ev in text.push(&self.tokenizer.token_bytes(tok)).into_iter().flat_map(|e| calls.push(e)) {
                     let (ev, hit) = stops.filter(ev);
                     if let Some(ev) = ev {
                         if !on(ev) {
@@ -258,7 +266,9 @@ impl Session {
             logits = self.model.forward(&[tok], &mut self.cache, false)?;
             self.cached.push(tok);
         };
-        for ev in text.finish() {
+        let mut rest: Vec<GenEvent> = text.finish().into_iter().flat_map(|e| calls.push(e)).collect();
+        rest.extend(calls.finish());
+        for ev in rest {
             let (ev, hit) = stops.filter(ev);
             if let Some(ev) = ev {
                 on(ev);
@@ -423,7 +433,7 @@ impl TextStream {
 }
 
 /// Länge des längsten Endes von `s`, das ein echter Anfang von `tag` ist.
-fn partial_suffix(s: &str, tag: &str) -> usize {
+pub(crate) fn partial_suffix(s: &str, tag: &str) -> usize {
     (1..tag.len()).rev().find(|&n| s.len() >= n && s.is_char_boundary(s.len() - n) && tag.starts_with(&s[s.len() - n..])).unwrap_or(0)
 }
 

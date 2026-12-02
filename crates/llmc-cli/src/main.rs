@@ -8,6 +8,7 @@ mod hub;
 mod launch;
 mod models;
 mod run;
+mod serve;
 mod target;
 mod ui;
 
@@ -31,7 +32,7 @@ enum Cmd {
 
     /// Zeigt alle Modelle aller Backends
     Models {
-        /// Nur dieses Backend (llamacpp, ollama, lmstudio)
+        /// Nur dieses Backend (llmcraft, llamacpp, ollama, lmstudio)
         #[arg(long)]
         backend: Option<String>,
     },
@@ -82,6 +83,9 @@ enum Cmd {
     /// Chattet mit einem Modell (ohne --prompt: interaktiv)
     Run(run::RunArgs),
 
+    /// Startet einen OpenAI-kompatiblen API-Server (nur localhost, außer mit Token)
+    Serve(serve::ServeArgs),
+
     /// Startet die Desktop-App
     Ui,
 
@@ -111,6 +115,7 @@ async fn main() {
         Cmd::Info { target } => target::info(&target, cli.json).await,
         Cmd::Fit { target, fit } => target::fit(&target, &fit, cli.json).await,
         Cmd::Run(args) => run::run(args, cli.json).await,
+        Cmd::Serve(args) => serve::run(args, cli.json).await,
         Cmd::Ui => launch::run_ui(cli.json),
         Cmd::InstallShortcut { remove, no_desktop, no_start_menu } => {
             launch::install_shortcut(remove, !no_desktop, !no_start_menu, cli.json)

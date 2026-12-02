@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Die Engine auf allen Zielplattformen: baut, testet gegen die llama.cpp-
+  # Referenzdaten und prüft dabei den jeweiligen Rechenkern (AVX2 bzw. NEON).
+  engine:
+    name: Engine (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Tests
+        run: cargo test -p llmc-infer -p llmc-gguf -p llmc-core
+      - name: Tests ohne SIMD-Kern
+        run: cargo test -p llmc-infer
+        env:
+          LLMCRAFT_NO_SIMD: "1"
+      - name: Rechenkern anzeigen
+        run: cargo run -p llmc-infer --release --example matmul_bench
+
+  # Der ganze Workspace (CLI, Backends, Desktop-App).
+  workspace:
+    name: Workspace (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Bauen
+        run: cargo build --workspace --all-targets
+      - name: Tests
+        run: cargo test --workspace

@@ -31,7 +31,7 @@ pub struct RunArgs {
     pub max_tokens: Option<u32>,
     #[arg(long)]
     pub seed: Option<u64>,
-    /// Kontextlänge in Tokens (llamacpp: Vorgabe 8192)
+    /// Kontextlänge in Tokens (Vorgabe 8192)
     #[arg(long)]
     pub ctx: Option<u32>,
     /// GPU-Anteil: auto, max, off
@@ -141,7 +141,7 @@ async fn turn(
     let req = ChatRequest {
         model: model.id.clone(),
         messages: history.to_vec(),
-        sampling: Sampling { temperature: args.temperature, top_p: args.top_p, max_tokens: args.max_tokens, seed: args.seed },
+        sampling: Sampling { temperature: args.temperature, top_p: args.top_p, max_tokens: args.max_tokens, seed: args.seed, stop: Vec::new() },
         load: LoadOptions { context_length: args.ctx, gpu: args.gpu },
         think: if args.think {
             Some(true)

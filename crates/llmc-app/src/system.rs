@@ -33,6 +33,9 @@ impl System {
                         ui.horizontal(|ui| {
                             if b.reachable {
                                 Badge::new("bereit").variant(crate::app::soft(Tone::Good)).show(ui);
+                            } else if b.backend != llmc_engine::NATIVE {
+                                // Fremde Backends sind optional; ohne sie läuft alles weiter.
+                                Badge::new("optional").variant(crate::app::soft(Tone::Neutral)).show(ui);
                             } else {
                                 Badge::new("fehlt").variant(crate::app::soft(Tone::Warn)).show(ui);
                             }

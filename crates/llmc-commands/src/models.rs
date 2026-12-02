@@ -34,6 +34,6 @@ command!(
     "Modelle",
     "Alle Modelle aller Backends mit Größe, Quantisierung, Kontextlänge und Zustand. Fehlende Angaben kommen als Fact mit Grund. Ein nicht erreichbares Backend steht unter errors.",
     Effect::Read,
-    schema::object(json!({"backend": schema::one_of("Nur dieses Backend", &["llamacpp", "ollama", "lmstudio"])}), &[]),
+    schema::object(json!({"backend": schema::one_of("Nur dieses Backend", &["llmcraft", "llamacpp", "ollama", "lmstudio"])}), &[]),
     models
 );

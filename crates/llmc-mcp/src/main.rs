@@ -70,7 +70,7 @@ impl LlmTools {
 
 impl Tools for LlmTools {
     fn instructions(&self) -> String {
-        "LLM Craft verwaltet lokale Sprachmodelle (llama.cpp, Ollama, LM Studio) und lässt sie antworten. \
+        "LLM Craft verwaltet lokale Sprachmodelle (eigene Engine; optional llama.cpp, Ollama, LM Studio) und lässt sie antworten. \
          Nichts verlässt den Rechner, außer Anfragen an Hugging Face bei hub.*-Befehlen.\n\
          Ablauf: `chat` mit einem Modell aus `run_command {\"command\":\"models.list\"}`. \
          Jede Aktion ist ein Befehl: `list_commands` nennt IDs, Parameter-Schema und Wirkung, `run_command` führt einen aus, \
@@ -165,7 +165,7 @@ fn main() {
 
     let served = server.serve(std::io::stdin().lock(), std::io::stdout().lock());
 
-    // Gestartete llama-server beenden.
+    // Geladene Modelle freigeben, gestartete llama-server beenden.
     let t = server.tools();
     t.rt.block_on(t.ctx.engine.shutdown());
     if let Err(e) = served {

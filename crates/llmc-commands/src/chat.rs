@@ -99,7 +99,7 @@ pub async fn chat(ctx: &Ctx, args: ChatArgs) -> Result<ChatResult, CmdError> {
     let req = ChatRequest {
         model: model.id.clone(),
         messages,
-        sampling: Sampling { temperature: args.temperature, top_p: args.top_p, max_tokens: args.max_tokens, seed: args.seed },
+        sampling: Sampling { temperature: args.temperature, top_p: args.top_p, max_tokens: args.max_tokens, seed: args.seed, stop: Vec::new() },
         load: LoadOptions { context_length: args.context_length, gpu: args.gpu },
         think: args.think,
     };

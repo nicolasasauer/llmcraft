@@ -169,7 +169,7 @@ pub async fn pull(repo: &str, quant: Option<String>, file: Option<String>, force
         done.push(path);
     }
 
-    let model = format!("llamacpp/{}", llmc_hub::model_id(&done[0]));
+    let model = format!("{}/{}", llmc_engine::NATIVE, llmc_hub::model_id(&done[0]));
     if json {
         ui::print_json(&PullJson { model, files: done, fit: report })?;
     } else {

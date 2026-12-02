@@ -2,7 +2,7 @@
 
 Werkstatt für lokale Sprachmodelle: Modelle finden, prüfen, laden und ausführen, ohne dass etwas den Rechner verlässt. Das Konzept steht in [KONZEPT.md](KONZEPT.md).
 
-Stand: **MVP 0.1** mit Kommandozeile (`llmcraft-cli`) und erster Desktop-App (`llmcraft`).
+Stand: **MVP 0.1** mit Kommandozeile (`llmcraft-cli`), erster Desktop-App (`llmcraft`) und **eigener Inferenz-Engine**. LLM Craft braucht weder Ollama noch LM Studio noch llama.cpp: Es lädt GGUF-Modelle selbst, tokenisiert, rechnet und stellt eine OpenAI-kompatible API bereit.
 
 ## Bauen
 
@@ -52,12 +52,37 @@ llmcraft-cli install-shortcut
 | `fit <ziel> [--ctx N] [--kv f16\|q8_0\|q4_0]` | passt das Modell in den Grafikspeicher? |
 | `pull <besitzer/repo> [--quant Q4_K_M]` | herunterladen, fortsetzbar, mit SHA-256-Prüfung |
 | `run <modell> [-p "Frage"]` | chatten; ohne `-p` interaktiv |
+| `serve [--port 11500]` | OpenAI-kompatibler API-Server für andere Crafts und Werkzeuge |
 | `ui` | startet die Desktop-App |
 | `install-shortcut` | Verknüpfungen für die Desktop-App anlegen oder entfernen |
 
-`<ziel>` ist eine GGUF-Datei, ein lokales Modell (`llamacpp/name`) oder ein Hugging-Face-Repo. Jeder Befehl antwortet mit `--json` maschinenlesbar, `run --json` gibt ein Ereignis pro Zeile aus.
+`<ziel>` ist eine GGUF-Datei, ein lokales Modell (`llmcraft/name`) oder ein Hugging-Face-Repo. Jeder Befehl antwortet mit `--json` maschinenlesbar, `run --json` gibt ein Ereignis pro Zeile aus.
 
 Bei `run` geht die Antwort nach stdout. Phasen, Denkschritte und Messwerte gehen nach stderr, damit sich die Antwort sauber weiterleiten lässt.
+
+## Eigene Inferenz-Engine
+
+Die Crate `llmc-infer` ist in reinem Rust geschrieben und läuft im selben Prozess wie App oder CLI. Fremde Programme, C++ oder einen Hintergrund-Dienst braucht sie nicht.
+
+- **GGUF direkt:** speicherabgebildet geladen (auch geteilte Dateien), ohne Kopie und ohne Umwandlung.
+- **Quantisierungen:** F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, also alle gängigen Dateien von Q2_K bis Q8_0. IQ-Formate fehlen noch.
+- **Architekturen:** Llama (auch Mistral, SmolLM 1/2 …), Qwen 2/2.5/3, Phi-3, Gemma 1/2/3. Mixture-of-Experts noch nicht.
+- **Prüfung beim Laden:** Jede Tensorform wird gegen die Metadaten geprüft. Eine defekte oder unpassende Datei scheitert mit einer Meldung, nicht mitten in der Rechnung. Stürzt eine Rechnung doch ab, wird das Modell entladen und die nächste Anfrage lädt es frisch.
+- **Tokenizer:** Byte-BPE (Qwen, Llama 3, SmolLM, Mistral Nemo/Tekken, GPT-2) und SentencePiece (Llama 2, Mistral, Gemma, Phi-3) aus den GGUF-Metadaten. Nutzertext kann keine Steuertokens einschleusen. Kennt die Engine die Vorzerlegung eines Modells nicht, sagt sie das beim Laden, statt stillschweigend abzuweichen.
+- **Chat-Vorlagen:** ChatML, Llama 3, Gemma, Phi-3/4, Mistral (drei Varianten), Llama 2, DeepSeek R1, Granite. Erkannt wird an der Vorlage in der Datei, der Prompt wird selbst gebaut.
+- **Denkschritte:** `<think>…</think>` wird getrennt gestreamt. Bei Qwen 3 lässt sich das Denken abschalten.
+- **Sampling:** Temperatur, top-k, top-p, min-p, Wiederholungsstrafe, Seed, Stopptexte.
+- **KV-Cache-Wiederverwendung:** Bei Folgefragen wird nur der neue Teil des Verlaufs gerechnet.
+- **Abbrechen:** Hört niemand mehr zu (Client getrennt, App geschlossen), endet die Rechnung, auch schon während des Prompts.
+- **Rechnen:** auf der CPU, parallel über die physischen Kerne (auf Apple Silicon die Leistungskerne), mit handgeschriebenen Kernen für AVX2 (x86-64) und NEON (ARM64). Ein SIMD-Kern wird nur genutzt, wenn er beim Start denselben Wert liefert wie der einfache Code; sonst rechnet die Engine portabel weiter. Gewichte bleiben quantisiert, die Aktivierungen werden blockweise auf int8 gebracht.
+
+Geprüft gegen llama.cpp: Der Tokenizer liefert bei allen Testdaten von llama.cpp dasselbe Ergebnis (Qwen 2, Qwen 3.5, Llama 3, Llama 2, Phi-3, GPT-2, dazu SmolLM und Tekken mit eigenen Grenzfällen). Die Logits stimmen für alle sieben Architekturen überein, und bei allen Quantisierungen liegt die Engine gegenüber den exakt entpackten Gewichten mindestens so nah wie llama.cpp.
+
+Diese Vergleiche laufen als Tests mit (`cargo test -p llmc-infer`): Winzige Modelle aller Architekturen werden im Test erzeugt und gegen Referenz-Logits aus llama.cpp gerechnet, jeder Quantisierungstyp gegen Zeilen, die llama.cpp quantisiert und gguf-py entpackt hat. Die Referenzdaten liegen unter `crates/llmc-infer/tests/data` und lassen sich mit `tests/tools/make_reference.py` erneuern. Werkzeuge für echte Modelle (Logits vergleichen, Tempo messen) liegen unter `crates/llmc-infer/examples/`. Die CI baut und testet auf Linux (x86-64 und ARM64), macOS (Apple Silicon) und Windows.
+
+**Tempo:** Die Engine ist auf Korrektheit und Übertragbarkeit gebaut, nicht auf Höchsttempo. llama.cpp ist auf derselben CPU derzeit um ein Mehrfaches schneller (gemessen auf einem AVX-512-Rechner mit einem kleinen Testmodell: etwa 4- bis 8-mal). Wer das Tempo braucht, nimmt bis auf Weiteres `llama-server` als optionales Backend. `cargo run -p llmc-infer --release --example bench -- modell.gguf` misst es auf dem eigenen Rechner.
+
+Noch nicht dabei: Rechnen auf der GPU. Bis dahin kann ein vorhandener `llama-server` als optionales Backend die GPU übernehmen.
 
 ## MCP-Server
 
@@ -82,13 +107,27 @@ claude mcp add llmcraft -- C:\Pfad\zu\llmcraft-mcp.exe
 
 | Backend | Modelle | Voraussetzung |
 |---|---|---|
-| `llamacpp` | eigene GGUF-Dateien und der LM-Studio-Modellordner (ohne Kopie) | `llama-server` aus [llama.cpp](https://github.com/ggml-org/llama.cpp/releases) in `%LOCALAPPDATA%\llmcraft\bin`, im `PATH` oder per `LLMCRAFT_LLAMA_SERVER` |
-| `ollama` | was Ollama installiert hat | laufendes Ollama (`OLLAMA_HOST`) |
-| `lmstudio` | was LM Studio installiert hat | laufender LM-Studio-Server (`LMSTUDIO_URL`) |
+| `llmcraft` | eigene GGUF-Dateien und der LM-Studio-Modellordner (ohne Kopie) | keine: die eigene Engine |
+| `llamacpp` | dieselben Dateien, gerechnet von `llama-server` (z. B. auf der GPU) | optional: `llama-server` aus [llama.cpp](https://github.com/ggml-org/llama.cpp/releases) in `%LOCALAPPDATA%\llmcraft\bin`, im `PATH` oder per `LLMCRAFT_LLAMA_SERVER` |
+| `ollama` | was Ollama installiert hat | optional: laufendes Ollama (`OLLAMA_HOST`) |
+| `lmstudio` | was LM Studio installiert hat | optional: laufender LM-Studio-Server (`LMSTUDIO_URL`) |
 
-Modellnamen tragen das Backend als Präfix (`ollama/qwen3:8b`). Ohne Präfix wird ein Name aufgelöst, solange er eindeutig ist.
+Modellnamen tragen das Backend als Präfix (`llmcraft/Qwen3-8B-Q4_K_M`, `ollama/qwen3:8b`). Ohne Präfix wird ein Name aufgelöst, solange er eindeutig ist. Ist dieselbe Datei über mehrere Backends erreichbar, gewinnt die eigene Engine. Alte Namen mit `llamacpp/` laufen ohne `llama-server` automatisch über die eigene Engine.
 
-llama.cpp läuft im MVP als Unterprozess (`llama-server`) und ist noch nicht eingebunden. Für das Einbinden fehlen auf dem Build-Rechner libclang und das Vulkan SDK. Hinter dem `Backend`-Trait lässt sich das später austauschen.
+Die fremden Backends sind reine Umstiegshilfen. Laufen sie nicht, erscheint das nur als Hinweis und blockiert nichts.
+
+## API-Server
+
+```powershell
+llmcraft-cli serve                       # http://127.0.0.1:11500/v1
+llmcraft-cli serve --host 0.0.0.0 --token geheim   # im Heimnetz, nur mit Token
+```
+
+OpenAI-kompatibel: `GET /v1/models`, `POST /v1/chat/completions` mit und ohne Streaming. Denkschritte kommen getrennt als `reasoning_content`, `stream_options.include_usage` liefert die Tokenzahlen. `stop` wird unterstützt. Nicht unterstützte Parameter, die das Ergebnis ändern würden (`n > 1`, `tools`, `logprobs`, `response_format` außer Text, Bilder), werden mit `400` und Grund abgelehnt, unbekannte Zusatzfelder toleriert.
+
+Auf localhost muss der `Host`-Kopf der Anfrage zu localhost passen; das schützt vor Webseiten, die den Browser per DNS-Rebinding auf den lokalen Server lenken. Trennt ein Client die Verbindung, endet die Rechnung.
+
+Hinweis für Windows: Ein geladenes Modell ist als Datei gesperrt und lässt sich erst nach dem Entladen (Programm beenden oder anderes Modell laden) löschen oder überschreiben.
 
 ## Umgebungsvariablen
 
@@ -96,7 +135,11 @@ llama.cpp läuft im MVP als Unterprozess (`llama-server`) und ist noch nicht ein
 |---|---|
 | `LLMCRAFT_HOME` | Datenverzeichnis (Vorgabe: `%LOCALAPPDATA%\llmcraft`) |
 | `LLMCRAFT_MODELS` | Modellordner (Vorgabe: `<home>\models`) |
-| `LLMCRAFT_LLAMA_SERVER` | Pfad zu `llama-server` |
+| `LLMCRAFT_LLAMA_SERVER` | Pfad zu `llama-server` (optional) |
+| `LLMCRAFT_API_TOKEN` | Token für `serve` |
+| `LLMCRAFT_THREADS` | Rechen-Threads der eigenen Engine (Vorgabe: physische Kerne, auf Apple Silicon die Leistungskerne) |
+| `LLMCRAFT_NO_SIMD` | gesetzt: eigene Engine ohne AVX2-/NEON-Kern (zur Fehlersuche) |
+| `RAYON_NUM_THREADS` | Rechen-Threads der eigenen Engine (Vorgabe: alle Kerne) |
 | `HF_TOKEN` | Token für geschützte Hugging-Face-Repos |
 | `OLLAMA_HOST`, `LMSTUDIO_URL` | Adressen der Fremd-Backends |
 | `NO_COLOR` | Farben abschalten |
@@ -109,7 +152,8 @@ llama.cpp läuft im MVP als Unterprozess (`llama-server`) und ist noch nicht ein
 | `llmc-gguf` | GGUF-Kopf lesen, Quantisierung, KV-Cache pro Token |
 | `llmc-hw` | GPU (Windows: DXGI + Leistungsindikatoren; Linux: nvidia-smi, sysfs), RAM, Speicherschätzung |
 | `llmc-hub` | Hugging Face: Suche, Dateiliste, Kopf per Range, fortsetzbarer Download |
-| `llmc-engine` | Backends `llamacpp`, `ollama`, `lmstudio` hinter einem Trait, Herzschlag bei Stille |
+| `llmc-infer` | die eigene Inferenz-Engine: GGUF laden, Tokenizer, Chat-Vorlagen, Transformer, Sampling |
+| `llmc-engine` | Backends `llmcraft` (eigene Engine), optional `llamacpp`, `ollama`, `lmstudio` hinter einem Trait, Herzschlag bei Stille |
 | `llmc-commands` | Befehlsregister: jede Aktion ist ein Befehl (typisiert und als JSON) |
 | `llmc-mcp` | `llmcraft-mcp`, MCP-Server über stdio |
 | `llmc-cli` | `llmcraft-cli` |

@@ -24,7 +24,7 @@ impl LmStudio {
     }
 
     async fn raw_models(&self) -> Result<Vec<Value>, String> {
-        let resp = self.http.get(format!("{}/api/v0/models", self.base)).send().await.map_err(|e| e.to_string())?;
+        let resp = self.http.get(format!("{}/api/v0/models", self.base)).send().await.map_err(crate::request_error)?;
         if !resp.status().is_success() {
             return Err(format!("/api/v0/models: HTTP {}", resp.status()));
         }
@@ -141,6 +141,9 @@ impl Backend for LmStudio {
         }
         if let Some(seed) = s.seed {
             body["seed"] = json!(seed);
+        }
+        if !s.stop.is_empty() {
+            body["stop"] = json!(s.stop);
         }
 
         let resp = match self.http.post(format!("{}/api/v0/chat/completions", self.base)).json(&body).send().await {

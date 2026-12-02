@@ -71,7 +71,7 @@ command!(
     Cmd,
     "app.doctor",
     "Diagnose",
-    "Prüft Backends (llama.cpp, Ollama, LM Studio), GPU, Arbeitsspeicher, Modellordner und Hugging Face und nennt, was fehlt.",
+    "Prüft Backends (eigene Engine; optional llama.cpp, Ollama, LM Studio), GPU, Arbeitsspeicher, Modellordner und Hugging Face und nennt, was fehlt.",
     Effect::Network,
     schema::object(json!({}), &[]),
     doctor

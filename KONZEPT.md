@@ -32,7 +32,7 @@ Der eigentliche Mehrwert: Heute steuert eine Cloud-KI die Crafts über MCP. Mit 
 | LM Studio | gute GUI | Open Source, nativ in Rust, per Agent steuerbar, in eine Suite eingebunden |
 | Jan, GPT4All | Chat-Apps | Experimentier- und Messwerkzeuge statt nur eines Chats; Projektdateien |
 | Open WebUI | Web-Frontend | kein Server und kein Docker nötig, eine einzige native App |
-| llama.cpp | Engine | wird als Backend **genutzt**, nicht ersetzt |
+| llama.cpp | Engine | LLM Craft hat eine **eigene** Engine in Rust; llama.cpp bleibt als optionales Backend nutzbar |
 
 Positionierung: **„Photoshop für lokale LLMs“**. Es geht nicht nur ums Chatten, sondern ums Bearbeiten, Vergleichen und Einbinden.
 
@@ -127,8 +127,7 @@ llmcraft/
 ├─ crates/
 │  ├─ llmc-core        Datenmodell: Projekt, Session, Verlauf (Baum), Presets
 │  ├─ llmc-engine      Trait `InferenceBackend` + Scheduler, Warteschlange, KV-Cache-Verwaltung
-│  ├─ llmc-backend-llamacpp   Bindings an llama.cpp (CUDA, Vulkan, Metal, ROCm, CPU)
-│  ├─ llmc-backend-candle     reines Rust-Backend (auch für WASM/WebGPU)
+│  ├─ llmc-infer       eigene Inferenz-Engine in reinem Rust (GGUF, Tokenizer, Transformer, Sampling)
 │  ├─ llmc-hub         Hugging-Face-Suche, Downloads, Prüfsummen, Hardware-Fit
 │  ├─ llmc-rag         Parser, Chunking, Embeddings, Vektorindex
 │  ├─ llmc-mcp         MCP-Client (Tools) und MCP-Server (Steuerung)
@@ -156,8 +155,9 @@ pub trait InferenceBackend: Send + Sync {
 }
 ```
 
-- **MVP:** llama.cpp als Haupt-Backend, weil es die meisten Modelle, Quantisierungen und GPUs abdeckt.
-- **Danach:** candle für WASM/WebGPU und reine Rust-Builds; optional MLX auf Apple Silicon.
+- **Haupt-Backend: die eigene Engine `llmc-infer`** (reines Rust, im Prozess). Sie lädt GGUF selbst, kann die gängigen Quantisierungen (Q2_K bis Q8_0, F16, BF16) und die verbreiteten dichten Architekturen (Llama, Mistral, Qwen 2/3, Phi-3, Gemma 1–3) und rechnet auf der CPU (AVX2/NEON). Damit ist LLM Craft nicht mehr auf llama.cpp, Ollama oder LM Studio angewiesen.
+- **Als Nächstes:** GPU über wgpu-Compute-Shader (Vulkan, DirectX 12, Metal), passend zum UI-Stack der Suite, der wgpu ohnehin nutzt. Danach MoE, IQ-Quantisierungen und WASM/WebGPU.
+- **Optional:** ein vorhandener `llama-server` als Backend, z. B. für GPU-Beschleunigung, solange die eigene Engine nur die CPU nutzt.
 - **Fremd-Backends als Adapter:** Ein schon laufendes Ollama oder LM Studio lässt sich als Backend einbinden (wie im Gateway von *local_ai_remote*). So kann man umsteigen, ohne Modelle neu herunterzuladen, und beide Welten in der Arena vergleichen. Modellnamen tragen dann das Backend als Präfix (`ollama/qwen3:8b`, `llamacpp/qwen3-8b-q4`), weil die OpenAI-API nur einen flachen Namensraum kennt.
 - Das Backend ist pro Modell austauschbar, so lassen sich Backends in der Arena direkt vergleichen.
 
@@ -310,7 +310,7 @@ Aufbau wie in den anderen Crafts: links Struktur (Sessions, Wissen, Tools), in d
 
 ## 11. Risiken und offene Fragen
 
-- **Abhängigkeit von llama.cpp (C++):** passt nicht ganz zu „reines Rust“. Vorschlag: llama.cpp als klar gekapseltes Backend, candle als reine Rust-Alternative. Die Suite sollte festlegen, ob C++-Abhängigkeiten vertretbar sind.
+- **Abhängigkeit von llama.cpp (C++):** gelöst. Die eigene Engine `llmc-infer` ist reines Rust; llama.cpp, Ollama und LM Studio sind nur noch optionale Backends. Offen ist die GPU-Beschleunigung in der eigenen Engine (geplant über wgpu).
 - **GPU-Vielfalt:** CUDA, ROCm, Vulkan, Metal bedeuten viele Build-Varianten. Der Launcher könnte automatisch den passenden Build wählen.
 - **Tool-Calling kleiner Modelle** ist oft unzuverlässig. Gegenmittel: Grammatik-geführte Ausgabe, Eval-Anzeige pro Modell, einfache Tool-Schemata.
 - **Modell-Lizenzen** sind uneinheitlich (Llama, Gemma, Apache, MIT). Die Lizenzanzeige ist Pflicht, eine Rechtsprüfung wird nicht ersetzt.

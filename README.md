@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/app-icon/hicolor/256x256/apps/llmcraft.png" width="128" height="128" alt="LLM-Craft-Icon: ein gestochener Rabe auf einer petrolfarbenen Kachel">
+  <img src="assets/app-icon/hicolor/256x256/apps/llmcraft.png" width="128" height="128" alt="LLM-Craft-Icon: ein gestochener Papagei auf einer petrolfarbenen Kachel">
 </p>
 
 # LLM Craft
@@ -38,7 +38,7 @@ Der erste Build dauert länger, weil die Desktop-App das Craft-Framework aus
 |---|---|---|
 | ![Bibliothek](docs/images/bibliothek.png) | ![Dateien eines Repos](docs/images/entdecken-dateien.png) | ![Chat im Dunkelmodus](docs/images/chat-dunkel.png) |
 
-Das Icon, ein gestochener Rabe im Stil der Crafting Apps, und seine Dateien sind in [assets/app-icon](assets/app-icon/README.md) beschrieben.
+Das Icon, ein gestochener Papagei im Stil der Crafting Apps, und seine Dateien sind in [assets/app-icon](assets/app-icon/README.md) beschrieben.
 
 Für Screenshots und Arbeit an der Oberfläche ohne laufende Backends füllt `LLMCRAFT_DEMO=1` die App mit Beispieldaten; `LLMCRAFT_DEMO_VIEW` (`chat`, `settings`, `start`, `welcome`, `library`, `discover`, `repo`, `system`) wählt die Ansicht, `LLMCRAFT_DEMO_MODE=dark` den Dunkelmodus.
 

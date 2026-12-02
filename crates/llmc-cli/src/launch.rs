@@ -136,7 +136,7 @@ mod platform {
     use anyhow::{Context, Result};
     use std::path::{Path, PathBuf};
 
-    /// Das App-Icon (der Rabe) in den Größen des hicolor-Themas.
+    /// Das App-Icon (der Papagei) in den Größen des hicolor-Themas.
     const ICONS: [(&str, &[u8]); 4] = [
         ("32x32", include_bytes!("../../../assets/app-icon/hicolor/32x32/apps/llmcraft.png")),
         ("64x64", include_bytes!("../../../assets/app-icon/hicolor/64x64/apps/llmcraft.png")),

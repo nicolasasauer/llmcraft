@@ -36,7 +36,7 @@ const SHARED_WARN_BYTES: u64 = 1 << 30;
 /// Unter so viel eigenem Grafikspeicher ist geteilter Speicher der Normalfall (2 GiB).
 const SHARED_WARN_MIN_VRAM: u64 = 2 << 30;
 
-/// Die Farbe von LLM Craft: das Feld hinter dem Raben.
+/// Die Farbe von LLM Craft: das Feld hinter dem Papagei.
 pub const BRAND: [u8; 4] = [0x2c, 0x7a, 0x87, 0xff];
 
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
@@ -454,7 +454,7 @@ pub fn backend_name(b: &str) -> &'static str {
     }
 }
 
-/// Das Logo der Marke (der Rabe) als Textur.
+/// Das Logo der Marke (der Papagei) als Textur.
 fn load_logo(ctx: &Context) -> egui::TextureHandle {
     let img = decode_png(include_bytes!("../../../assets/app-icon/hicolor/128x128/apps/llmcraft.png"))
         .map(|(w, h, rgba)| egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba))

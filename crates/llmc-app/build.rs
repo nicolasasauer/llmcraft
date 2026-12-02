@@ -1,4 +1,4 @@
-//! Bettet unter Windows das App-Icon (den Raben) und die Versionsangaben in
+//! Bettet unter Windows das App-Icon (den Papagei) und die Versionsangaben in
 //! `llmcraft.exe` ein: Taskleiste, Startmenü, Explorer und Alt-Tab zeigen es.
 
 fn main() {

@@ -444,6 +444,20 @@ mod tests {
         RemoteFile { path: path.into(), size, sha256: None }
     }
 
+    fn variant(name: &str, quant: &str, size: u64) -> Variant {
+        Variant { repo: "a/b".into(), quant: Some(quant.into()), files: vec![rf(name, size)], auxiliary: None }
+    }
+
+    #[test]
+    fn picks_q4_k_m_by_default_and_falls_back_sensibly() {
+        let all = vec![variant("a-Q8_0.gguf", "Q8_0", 100), variant("a-Q4_K_M.gguf", "Q4_K_M", 60), variant("a-Q2_K.gguf", "Q2_K", 30)];
+        assert_eq!(pick_variant(&all, None, None).unwrap().quant.as_deref(), Some("Q4_K_M"));
+        let no_q4 = vec![variant("a-Q8_0.gguf", "Q8_0", 100), variant("a-Q5_K_M.gguf", "Q5_K_M", 70), variant("a-Q4_K_S.gguf", "Q4_K_S", 57)];
+        assert_eq!(pick_variant(&no_q4, None, None).unwrap().quant.as_deref(), Some("Q4_K_S"));
+        assert!(pick_variant(&all, Some("Q6_K"), None).is_err());
+        assert_eq!(pick_variant(&all, None, Some("a-Q2_K.gguf")).unwrap().quant.as_deref(), Some("Q2_K"));
+    }
+
     #[test]
     fn groups_split_files_and_projectors() {
         let v = group_variants(

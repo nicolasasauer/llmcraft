@@ -78,13 +78,14 @@ pub enum Phase {
 }
 
 impl Phase {
+    /// Englischer Name der Phase; die Oberflächen übersetzen ihn (`llmc-l10n`).
     pub fn label(self) -> &'static str {
         match self {
-            Phase::Queued => "wartet",
-            Phase::Accepted => "angenommen",
-            Phase::LoadingModel => "lädt Modell",
-            Phase::ProcessingPrompt => "liest Prompt",
-            Phase::Generating => "schreibt",
+            Phase::Queued => "waiting",
+            Phase::Accepted => "accepted",
+            Phase::LoadingModel => "loading the model",
+            Phase::ProcessingPrompt => "reading the prompt",
+            Phase::Generating => "writing",
         }
     }
 }

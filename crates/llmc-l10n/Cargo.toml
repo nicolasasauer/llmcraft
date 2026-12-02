@@ -1,0 +1,19 @@
+[package]
+name = "llmc-l10n"
+description = "LLM Craft's interface text: English source text, translated through the Craft suite's craft-i18n"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+build = "build.rs"
+
+[dependencies]
+craft-i18n.workspace = true
+log.workspace = true
+
+[build-dependencies]
+craft-i18n-build.workspace = true
+
+[lints]
+workspace = true

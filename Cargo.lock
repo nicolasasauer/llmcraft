@@ -1529,6 +1529,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-i18n-build"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=82ae5969349f2f70175011e01983eea32e4ae905#82ae5969349f2f70175011e01983eea32e4ae905"
+
+[[package]]
 name = "craft-imaging"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=82ae5969349f2f70175011e01983eea32e4ae905#82ae5969349f2f70175011e01983eea32e4ae905"
@@ -4183,12 +4188,13 @@ dependencies = [
  "dirs 6.0.0",
  "futures-util",
  "indicatif",
+ "llmc-commands",
  "llmc-core",
  "llmc-engine",
  "llmc-gguf",
- "llmc-hub",
  "llmc-hw",
- "reqwest 0.12.28",
+ "llmc-l10n",
+ "llmc-mcp",
  "serde",
  "serde_json",
  "tokio",
@@ -4283,6 +4289,15 @@ dependencies = [
  "memmap2",
  "num_cpus",
  "rayon",
+]
+
+[[package]]
+name = "llmc-l10n"
+version = "0.1.0"
+dependencies = [
+ "craft-i18n",
+ "craft-i18n-build",
+ "log",
 ]
 
 [[package]]

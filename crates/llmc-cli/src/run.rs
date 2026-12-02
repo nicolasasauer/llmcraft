@@ -5,24 +5,27 @@
 //! Mit `--json` kommt jedes Ereignis als eigene JSON-Zeile.
 
 use crate::ui;
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use clap::Args;
-use futures_util::StreamExt;
-use llmc_core::{ChatMessage, ChatRequest, Event, GpuMode, LoadOptions, Metrics, Phase, Role, Sampling};
-use llmc_engine::{Engine, ModelEntry};
+use llmc_commands::{ChatArgs, Ctx, Progress};
+use llmc_core::{ChatMessage, Event, GpuMode, Metrics, Phase, Role};
+use llmc_l10n::{fp, t};
 use std::io::{IsTerminal, Read, Write};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 #[derive(Args)]
 pub struct RunArgs {
-    /// Modell: backend/id oder eindeutiger Name (`llmcraft-cli models`)
+    /// The model: backend/id or a unique name (`llmcraft-cli models`)
     pub model: String,
-    /// Einmalige Frage; `-` liest sie von stdin. Ohne: interaktiver Chat
+    /// One question; `-` reads it from stdin. Without it: an interactive chat
     #[arg(short, long)]
     pub prompt: Option<String>,
-    /// System-Prompt
+    /// System prompt
     #[arg(long)]
     pub system: Option<String>,
+    /// Store the chat: `new` starts one, an id from `llmcraft-cli chats` continues it
+    #[arg(long)]
+    pub chat: Option<String>,
     #[arg(long)]
     pub temperature: Option<f32>,
     #[arg(long)]
@@ -31,19 +34,19 @@ pub struct RunArgs {
     pub max_tokens: Option<u32>,
     #[arg(long)]
     pub seed: Option<u64>,
-    /// Kontextlänge in Tokens (Vorgabe 8192)
+    /// Context length in tokens (default 8192)
     #[arg(long)]
     pub ctx: Option<u32>,
-    /// GPU-Anteil: auto, max, off
+    /// How much of the model goes to the GPU: auto, max, off
     #[arg(long, default_value = "auto", value_parser = parse_gpu)]
     pub gpu: GpuMode,
-    /// Denkschritte anfordern
+    /// Ask for reasoning
     #[arg(long, conflicts_with = "no_think")]
     pub think: bool,
-    /// Denkschritte abschalten
+    /// Turn reasoning off
     #[arg(long)]
     pub no_think: bool,
-    /// Denkschritte nicht anzeigen (sie werden trotzdem erzeugt, wenn das Modell denkt)
+    /// Do not show reasoning (it is still generated when the model reasons)
     #[arg(long)]
     pub hide_reasoning: bool,
 }
@@ -53,23 +56,25 @@ fn parse_gpu(s: &str) -> Result<GpuMode, String> {
         "auto" => Ok(GpuMode::Auto),
         "max" => Ok(GpuMode::Max),
         "off" => Ok(GpuMode::Off),
-        _ => Err("erlaubt: auto, max, off".into()),
+        _ => Err("allowed: auto, max, off".into()),
     }
 }
 
-pub async fn run(args: RunArgs, json: bool) -> Result<i32> {
-    let engine = Engine::with_defaults();
-    let model = engine.resolve(&args.model).await.map_err(|e| anyhow!(e))?;
-    let result = session(&engine, &model, &args, json).await;
-    engine.shutdown().await;
+/// Der Verlauf einer Sitzung: im Speicher, oder als gespeicherter Chat.
+struct History {
+    messages: Vec<ChatMessage>,
+    /// Gespeicherter Chat (`new` vor der ersten Antwort, danach seine ID).
+    chat: Option<String>,
+}
+
+pub async fn run(ctx: &Ctx, args: RunArgs, json: bool) -> Result<i32> {
+    let result = session(ctx, &args, json).await;
+    ctx.engine.shutdown().await;
     result
 }
 
-async fn session(engine: &Engine, model: &ModelEntry, args: &RunArgs, json: bool) -> Result<i32> {
-    let mut history: Vec<ChatMessage> = Vec::new();
-    if let Some(s) = &args.system {
-        history.push(ChatMessage::new(Role::System, s.clone()));
-    }
+async fn session(ctx: &Ctx, args: &RunArgs, json: bool) -> Result<i32> {
+    let mut history = History { messages: Vec::new(), chat: args.chat.clone() };
 
     if let Some(p) = &args.prompt {
         let prompt = if p == "-" {
@@ -79,25 +84,17 @@ async fn session(engine: &Engine, model: &ModelEntry, args: &RunArgs, json: bool
         } else {
             p.clone()
         };
-        history.push(ChatMessage::new(Role::User, prompt));
-        return Ok(match turn(engine, model, args, &history, json).await? {
-            Some(_) => 0,
-            None => 1,
-        });
+        return Ok(if turn(ctx, args, &mut history, prompt, json).await? { 0 } else { 1 });
     }
 
     if !std::io::stdin().is_terminal() && !json {
         // Eingabe aus einer Pipe ohne --prompt: als eine Frage behandeln.
         let mut s = String::new();
         std::io::stdin().read_to_string(&mut s)?;
-        history.push(ChatMessage::new(Role::User, s));
-        return Ok(if turn(engine, model, args, &history, json).await?.is_some() { 0 } else { 1 });
+        return Ok(if turn(ctx, args, &mut history, s, json).await? { 0 } else { 1 });
     }
 
-    eprintln!(
-        "{}",
-        ui::dim(&format!("Chat mit {} · /neu leert den Verlauf · /ende oder Strg+D beendet", model.full_name()))
-    );
+    eprintln!("{}", ui::dim(&fp("Chat with {model} · /new clears the history · /quit or Ctrl+D ends", &[("model", &args.model)])));
     let mut stdin = BufReader::new(tokio::io::stdin()).lines();
     loop {
         eprint!("{} ", ui::bold(">"));
@@ -112,37 +109,104 @@ async fn session(engine: &Engine, model: &ModelEntry, args: &RunArgs, json: bool
             "" => continue,
             "/ende" | "/exit" | "/quit" => break,
             "/neu" | "/new" => {
-                history.retain(|m| m.role == Role::System);
-                eprintln!("{}", ui::dim("Verlauf geleert."));
+                history.messages.clear();
+                if history.chat.is_some() {
+                    history.chat = Some(llmc_commands::NEW_CHAT.into());
+                }
+                eprintln!("{}", ui::dim(t("History cleared.")));
                 continue;
             }
             _ => {}
         }
-        history.push(ChatMessage::new(Role::User, line));
-        match turn(engine, model, args, &history, json).await? {
-            Some(answer) => history.push(ChatMessage::new(Role::Assistant, answer)),
-            // Fehlgeschlagene Frage nicht im Verlauf behalten.
-            None => {
-                history.pop();
-            }
-        }
+        turn(ctx, args, &mut history, line.to_string(), json).await?;
     }
     Ok(0)
 }
 
-/// Eine Frage, eine Antwort. `None`, wenn es einen Fehler gab.
-async fn turn(
-    engine: &Engine,
-    model: &ModelEntry,
-    args: &RunArgs,
-    history: &[ChatMessage],
-    json: bool,
-) -> Result<Option<String>> {
-    let req = ChatRequest {
-        model: model.id.clone(),
-        messages: history.to_vec(),
-        sampling: Sampling { temperature: args.temperature, top_p: args.top_p, max_tokens: args.max_tokens, seed: args.seed, stop: Vec::new() },
-        load: LoadOptions { context_length: args.ctx, gpu: args.gpu },
+/// Was die Ausgabe einer Antwort über deren Verlauf wissen muss.
+#[derive(Default)]
+struct Printer {
+    started: bool,
+    in_reasoning: bool,
+    waited: u32,
+    ends_with_newline: bool,
+}
+
+impl Printer {
+    fn event(&mut self, ev: &Event, json: bool, hide_reasoning: bool) -> Result<()> {
+        if json {
+            println!("{}", serde_json::to_string(ev)?);
+            return Ok(());
+        }
+        match ev {
+            Event::Status { phase, note } => {
+                if !self.started && !matches!(phase, Phase::Generating | Phase::Queued) {
+                    let text = match note {
+                        Some(n) => format!("· {} – {n}", t(phase.label())),
+                        None => format!("· {}", t(phase.label())),
+                    };
+                    eprintln!("{}", ui::dim(&text));
+                }
+            }
+            Event::Heartbeat => {
+                self.waited += 10;
+                if !self.started {
+                    eprintln!("{}", ui::dim(&fp("· still computing ({n} s)", &[("n", &self.waited.to_string())])));
+                }
+            }
+            Event::Reasoning { text } => {
+                self.started = true;
+                if !hide_reasoning {
+                    if !self.in_reasoning {
+                        eprint!("{} ", ui::dim(t("[reasoning]")));
+                        self.in_reasoning = true;
+                    }
+                    eprint!("{}", ui::dim(text));
+                    std::io::stderr().flush().ok();
+                }
+            }
+            Event::Delta { text } => {
+                self.started = true;
+                if self.in_reasoning {
+                    eprintln!();
+                    eprintln!();
+                    self.in_reasoning = false;
+                }
+                print!("{text}");
+                std::io::stdout().flush().ok();
+                if !text.is_empty() {
+                    self.ends_with_newline = text.ends_with('\n');
+                }
+            }
+            Event::Done { metrics } => {
+                if !self.ends_with_newline {
+                    println!();
+                }
+                eprintln!("{}", ui::dim(&metrics_line(metrics)));
+            }
+            // Der Fehler kommt auch als Ergebnis des Befehls und wird dort gemeldet.
+            Event::Error { .. } => {}
+        }
+        Ok(())
+    }
+}
+
+/// Eine Frage, eine Antwort. `false`, wenn es einen Fehler gab oder abgebrochen wurde.
+async fn turn(ctx: &Ctx, args: &RunArgs, history: &mut History, prompt: String, json: bool) -> Result<bool> {
+    let stored = history.chat.is_some();
+    let chat_args = ChatArgs {
+        model: args.model.clone(),
+        // Ein gespeicherter Chat bringt seinen Verlauf selbst mit.
+        messages: if stored { Vec::new() } else { history.messages.clone() },
+        prompt: Some(prompt.clone()),
+        system: args.system.clone(),
+        chat: history.chat.clone(),
+        temperature: args.temperature,
+        top_p: args.top_p,
+        max_tokens: args.max_tokens,
+        seed: args.seed,
+        context_length: args.ctx,
+        gpu: args.gpu,
         think: if args.think {
             Some(true)
         } else if args.no_think {
@@ -152,114 +216,77 @@ async fn turn(
         },
     };
 
-    let stream = engine.chat(model, req);
-    tokio::pin!(stream);
-    let mut answer = String::new();
-    let mut started = false;
-    let mut in_reasoning = false;
-    let mut waited = 0u32;
-    let mut out = std::io::stdout();
-
-    loop {
-        let ev = tokio::select! {
-            ev = stream.next() => ev,
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let ctx = ctx.clone().with_progress(tx);
+    let answer = llmc_commands::chat(&ctx, chat_args);
+    tokio::pin!(answer);
+    let mut printer = Printer::default();
+    let result = loop {
+        tokio::select! {
+            biased;
+            Some(Progress::Chat { event }) = rx.recv() => printer.event(&event, json, args.hide_reasoning)?,
+            r = &mut answer => break r,
             _ = tokio::signal::ctrl_c() => {
-                eprintln!("\n{}", ui::yellow("abgebrochen"));
-                return Ok(None);
+                eprintln!("\n{}", ui::yellow(t("cancelled")));
+                return Ok(false);
             }
-        };
-        let Some(ev) = ev else {
-            eprintln!("{}", ui::red("Antwortstrom endete ohne Abschluss"));
-            return Ok(None);
-        };
-        if json {
-            println!("{}", serde_json::to_string(&ev)?);
         }
-        match ev {
-            Event::Status { phase, note } => {
-                if !json && !started && !matches!(phase, Phase::Generating | Phase::Queued) {
-                    let text = match note {
-                        Some(n) => format!("· {} – {n}", phase.label()),
-                        None => format!("· {}", phase.label()),
-                    };
-                    eprintln!("{}", ui::dim(&text));
-                }
+    };
+    // Was der Befehl kurz vor seinem Ende noch gemeldet hat.
+    while let Ok(Progress::Chat { event }) = rx.try_recv() {
+        printer.event(&event, json, args.hide_reasoning)?;
+    }
+    match result {
+        Ok(r) => {
+            if stored {
+                history.chat = r.chat;
+            } else {
+                history.messages.push(ChatMessage::new(Role::User, prompt));
+                history.messages.push(ChatMessage::new(Role::Assistant, r.answer));
             }
-            Event::Heartbeat => {
-                waited += 10;
-                if !json && !started {
-                    eprintln!("{}", ui::dim(&format!("· rechnet noch ({waited} s)")));
+            Ok(true)
+        }
+        Err(e) => {
+            if !json {
+                if printer.started {
+                    println!();
                 }
+                eprintln!("{} {e}", ui::red(t("Error:")));
             }
-            Event::Reasoning { text } => {
-                started = true;
-                if !json && !args.hide_reasoning {
-                    if !in_reasoning {
-                        eprint!("{}", ui::dim("[denkt] "));
-                        in_reasoning = true;
-                    }
-                    eprint!("{}", ui::dim(&text));
-                    std::io::stderr().flush().ok();
-                }
-            }
-            Event::Delta { text } => {
-                started = true;
-                if !json {
-                    if in_reasoning {
-                        eprintln!();
-                        eprintln!();
-                        in_reasoning = false;
-                    }
-                    print!("{text}");
-                    out.flush().ok();
-                }
-                answer.push_str(&text);
-            }
-            Event::Done { metrics } => {
-                if !json {
-                    if !answer.ends_with('\n') {
-                        println!();
-                    }
-                    eprintln!("{}", ui::dim(&metrics_line(&metrics)));
-                }
-                return Ok(Some(answer));
-            }
-            Event::Error { message } => {
-                if !json {
-                    if started {
-                        println!();
-                    }
-                    eprintln!("{} {message}", ui::red("Fehler:"));
-                }
-                return Ok(None);
-            }
+            Ok(false)
         }
     }
 }
 
+fn seconds(ms: f64) -> String {
+    format!("{:.1}", ms / 1000.0)
+}
+
 fn metrics_line(m: &Metrics) -> String {
     let mut parts = Vec::new();
-    if let Some(t) = m.tokens_per_second.get() {
-        parts.push(format!("{t:.1} Tokens/s"));
+    if let Some(v) = m.tokens_per_second.get() {
+        parts.push(fp("{n} tokens/s", &[("n", &format!("{v:.1}"))]));
     }
     if let Some(n) = m.completion_tokens.get() {
-        parts.push(format!("{n} Tokens"));
+        parts.push(fp("{n} tokens", &[("n", &n.to_string())]));
     }
     if let Some(n) = m.prompt_tokens.get() {
-        let rate = m.prompt_tokens_per_second.get().map(|r| format!(" mit {r:.0}/s")).unwrap_or_default();
-        parts.push(format!("Prompt {n}{rate}"));
+        parts.push(match m.prompt_tokens_per_second.get() {
+            Some(r) => fp("prompt {n} at {rate}/s", &[("n", &n.to_string()), ("rate", &format!("{r:.0}"))]),
+            None => fp("prompt {n}", &[("n", &n.to_string())]),
+        });
     }
-    if let Some(t) = m.time_to_first_token_ms.get() {
-        parts.push(format!("erstes Token nach {:.1} s", t / 1000.0));
+    if let Some(v) = m.time_to_first_token_ms.get() {
+        parts.push(fp("first token after {n} s", &[("n", &seconds(*v))]));
     }
-    if let Some(t) = m.load_ms.get().filter(|t| **t >= 100.0) {
-        parts.push(format!("Laden {:.1} s", t / 1000.0));
+    if let Some(v) = m.load_ms.get().filter(|v| **v >= 100.0) {
+        parts.push(fp("loading {n} s", &[("n", &seconds(*v))]));
     }
-    if let Some(t) = m.total_ms.get() {
-        parts.push(format!("gesamt {:.1} s", t / 1000.0));
+    if let Some(v) = m.total_ms.get() {
+        parts.push(fp("total {n} s", &[("n", &seconds(*v))]));
     }
     if let Some(r) = m.stop_reason.get().filter(|r| r.as_str() != "stop" && r.as_str() != "eosFound") {
-        parts.push(format!("Ende: {r}"));
+        parts.push(fp("end: {reason}", &[("reason", r)]));
     }
     format!("[{}]", parts.join(" · "))
 }

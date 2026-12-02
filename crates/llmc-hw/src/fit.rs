@@ -18,13 +18,14 @@ pub enum Verdict {
 }
 
 impl Verdict {
+    /// Englischer Name des Urteils; die Oberflächen übersetzen ihn (`llmc-l10n`).
     pub fn label(self) -> &'static str {
         match self {
-            Verdict::Fits => "passt",
-            Verdict::Tight => "knapp",
-            Verdict::PartialCpu => "ein Teil läuft auf der CPU",
-            Verdict::TooLarge => "zu groß",
-            Verdict::NotEstimable => "nicht abschätzbar",
+            Verdict::Fits => "fits",
+            Verdict::Tight => "tight",
+            Verdict::PartialCpu => "partly on the CPU",
+            Verdict::TooLarge => "too large",
+            Verdict::NotEstimable => "not estimable",
         }
     }
 }

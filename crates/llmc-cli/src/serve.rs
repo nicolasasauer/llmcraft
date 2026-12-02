@@ -21,6 +21,7 @@ use clap::Args;
 use futures_util::StreamExt;
 use llmc_core::{ChatMessage, ChatRequest, Event, LoadOptions, Role, Sampling};
 use llmc_engine::Engine;
+use llmc_l10n::{fp, t};
 use serde_json::{json, Value};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -47,7 +48,7 @@ pub struct ServeArgs {
 const MAX_BODY: usize = 16 * 1024 * 1024;
 
 struct State {
-    engine: Engine,
+    engine: Arc<Engine>,
     token: Option<String>,
     ctx: Option<u32>,
     /// Lauscht nur auf localhost: dann muss der `Host`-Kopf dazu passen.
@@ -79,14 +80,14 @@ fn is_local_host(host: &str) -> bool {
     name.eq_ignore_ascii_case("localhost") || name.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
-pub async fn run(args: ServeArgs, json_out: bool) -> Result<i32> {
+pub async fn run(ctx: &llmc_commands::Ctx, args: ServeArgs, json_out: bool) -> Result<i32> {
     if !args.host.is_loopback() && args.token.as_deref().is_none_or(|t| t.trim().is_empty()) {
-        bail!("{} ist von außen erreichbar; dafür --token oder LLMCRAFT_API_TOKEN setzen", args.host);
+        bail!("{}", fp("{host} can be reached from outside; set --token or LLMCRAFT_API_TOKEN for that", &[("host", &args.host.to_string())]));
     }
     let addr = SocketAddr::new(args.host, args.port);
-    let listener = TcpListener::bind(addr).await.with_context(|| format!("{addr} ist belegt oder nicht erlaubt"))?;
+    let listener = TcpListener::bind(addr).await.with_context(|| fp("{address} is in use or not allowed", &[("address", &addr.to_string())]))?;
     let state = Arc::new(State {
-        engine: Engine::with_defaults(),
+        engine: ctx.engine.clone(),
         token: args.token.clone().filter(|t| !t.trim().is_empty()),
         ctx: args.ctx,
         loopback: args.host.is_loopback(),
@@ -94,8 +95,8 @@ pub async fn run(args: ServeArgs, json_out: bool) -> Result<i32> {
     if json_out {
         println!("{}", json!({"listening": format!("http://{addr}/v1")}));
     } else {
-        eprintln!("{} http://{addr}/v1", ui::green("LLM Craft API läuft auf"));
-        eprintln!("{}", ui::dim("OpenAI-kompatibel: GET /v1/models, POST /v1/chat/completions · Strg+C beendet"));
+        eprintln!("{} http://{addr}/v1", ui::green(t("The LLM Craft API is running at")));
+        eprintln!("{}", ui::dim(t("OpenAI-compatible: GET /v1/models, POST /v1/chat/completions · Ctrl+C stops")));
     }
     loop {
         tokio::select! {
@@ -137,7 +138,7 @@ async fn read_request(s: &mut TcpStream) -> Result<Option<Request>> {
             break p;
         }
         if buf.len() > 64 * 1024 {
-            bail!("Kopfzeilen zu lang");
+            bail!("the request headers are too long");
         }
         let n = s.read(&mut tmp).await?;
         if n == 0 {
@@ -160,7 +161,7 @@ async fn read_request(s: &mut TcpStream) -> Result<Option<Request>> {
         .and_then(|(_, v)| v.parse().ok())
         .unwrap_or(0);
     if len > MAX_BODY {
-        bail!("Anfrage zu groß");
+        bail!("the request is too large");
     }
     let mut body = buf[head_end + 4..].to_vec();
     // Manche Clients (curl bei größeren Anfragen) warten auf diese Zusage, bevor sie den Rumpf senden.
@@ -209,12 +210,12 @@ fn error(message: impl Into<String>, kind: &str) -> Value {
 async fn handle(mut s: TcpStream, state: Arc<State>) -> Result<()> {
     let Some(req) = read_request(&mut s).await? else { return Ok(()) };
     if state.loopback && req.header("host").is_some_and(|h| !is_local_host(h)) {
-        return respond(&mut s, 403, &error("Host-Kopf passt nicht zu localhost", "invalid_request_error")).await;
+        return respond(&mut s, 403, &error("the Host header does not name localhost", "invalid_request_error")).await;
     }
     if let Some(tok) = &state.token {
         let ok = req.header("authorization").and_then(|v| v.strip_prefix("Bearer ")).is_some_and(|v| same_token(v.trim(), tok));
         if !ok {
-            return respond(&mut s, 401, &error("Token fehlt oder ist falsch", "authentication_error")).await;
+            return respond(&mut s, 401, &error("the token is missing or wrong", "authentication_error")).await;
         }
     }
     let path = req.path.split('?').next().unwrap_or("");
@@ -230,50 +231,50 @@ async fn handle(mut s: TcpStream, state: Arc<State>) -> Result<()> {
             respond(&mut s, 200, &json!({"object": "list", "data": data})).await
         }
         ("POST", "/v1/chat/completions") => chat(&mut s, &state, &req.body).await,
-        (_, "/v1/models" | "/v1/chat/completions") => respond(&mut s, 405, &error("Methode nicht erlaubt", "invalid_request_error")).await,
-        _ => respond(&mut s, 404, &error(format!("unbekannter Pfad {path}"), "invalid_request_error")).await,
+        (_, "/v1/models" | "/v1/chat/completions") => respond(&mut s, 405, &error("method not allowed", "invalid_request_error")).await,
+        _ => respond(&mut s, 404, &error(format!("unknown path {path}"), "invalid_request_error")).await,
     }
 }
 
 /// Liest eine OpenAI-Anfrage. `Err` ist eine Begründung für `400`.
 fn parse_chat(body: &[u8], ctx: Option<u32>) -> Result<(String, ChatRequest, bool, bool), String> {
-    let v: Value = serde_json::from_slice(body).map_err(|e| format!("kein gültiges JSON: {e}"))?;
-    let model = v["model"].as_str().ok_or("model fehlt")?.to_string();
+    let v: Value = serde_json::from_slice(body).map_err(|e| format!("not valid JSON: {e}"))?;
+    let model = v["model"].as_str().ok_or("model is missing")?.to_string();
     if v["n"].as_u64().is_some_and(|n| n != 1) {
-        return Err("n > 1 wird nicht unterstützt".into());
+        return Err("n > 1 is not supported".into());
     }
     if v.get("tools").is_some_and(|t| t.as_array().is_some_and(|a| !a.is_empty())) {
-        return Err("tools werden noch nicht unterstützt".into());
+        return Err("tools are not supported yet".into());
     }
     if v.get("logprobs").and_then(Value::as_bool) == Some(true) {
-        return Err("logprobs werden noch nicht unterstützt".into());
+        return Err("logprobs are not supported yet".into());
     }
     match v["response_format"]["type"].as_str() {
         None | Some("text") => {}
-        Some(other) => return Err(format!("response_format {other:?} wird noch nicht unterstützt")),
+        Some(other) => return Err(format!("response_format {other:?} is not supported yet")),
     }
     let stop: Vec<String> = match &v["stop"] {
         Value::Null => Vec::new(),
         Value::String(s) => vec![s.clone()],
         Value::Array(a) => a
             .iter()
-            .map(|x| x.as_str().map(str::to_string).ok_or("stop muss Text oder eine Liste von Texten sein"))
+            .map(|x| x.as_str().map(str::to_string).ok_or("stop must be a string or a list of strings"))
             .collect::<Result<_, _>>()?,
-        _ => return Err("stop muss Text oder eine Liste von Texten sein".into()),
+        _ => return Err("stop must be a string or a list of strings".into()),
     };
     if stop.len() > MAX_STOP {
-        return Err(format!("höchstens {MAX_STOP} Stopptexte"));
+        return Err(format!("at most {MAX_STOP} stop strings"));
     }
     let stop: Vec<String> = stop.into_iter().filter(|s| !s.is_empty()).collect();
-    let msgs = v["messages"].as_array().ok_or("messages fehlt")?;
+    let msgs = v["messages"].as_array().ok_or("messages is missing")?;
     let mut messages = Vec::new();
     for m in msgs {
         let role = match m["role"].as_str() {
             Some("system") | Some("developer") => Role::System,
             Some("user") => Role::User,
             Some("assistant") => Role::Assistant,
-            Some(other) => return Err(format!("Rolle {other:?} wird nicht unterstützt")),
-            None => return Err("Nachricht ohne role".into()),
+            Some(other) => return Err(format!("role {other:?} is not supported")),
+            None => return Err("a message has no role".into()),
         };
         let content = match &m["content"] {
             Value::String(s) => s.clone(),
@@ -282,14 +283,14 @@ fn parse_chat(body: &[u8], ctx: Option<u32>) -> Result<(String, ChatRequest, boo
                 for p in parts {
                     match p["type"].as_str() {
                         Some("text") => text.push_str(p["text"].as_str().unwrap_or("")),
-                        Some(other) => return Err(format!("Inhaltstyp {other:?} wird nicht unterstützt")),
-                        None => return Err("Inhaltsteil ohne type".into()),
+                        Some(other) => return Err(format!("content type {other:?} is not supported")),
+                        None => return Err("a content part has no type".into()),
                     }
                 }
                 text
             }
             Value::Null => String::new(),
-            _ => return Err("content muss Text oder eine Liste von Textteilen sein".into()),
+            _ => return Err("content must be a string or a list of text parts".into()),
         };
         messages.push(ChatMessage::new(role, content));
     }
@@ -423,7 +424,7 @@ async fn chat(s: &mut TcpStream, state: &State, body: &[u8]) -> Result<()> {
             _ => {}
         }
     }
-    respond(s, 500, &error("Antwortstrom endete ohne Abschluss", "server_error")).await
+    respond(s, 500, &error("the answer stream ended without a result", "server_error")).await
 }
 
 async fn sse(s: &mut TcpStream, v: &Value) -> Result<()> {

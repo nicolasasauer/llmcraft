@@ -4,7 +4,8 @@
 //! so wie `cargo build` beide ablegt.
 
 use crate::ui;
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
+use llmc_l10n::{fp, t};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
@@ -12,14 +13,13 @@ const APP: &str = if cfg!(windows) { "llmcraft.exe" } else { "llmcraft" };
 
 /// Pfad der Desktop-App neben der laufenden CLI.
 pub fn app_path() -> Result<PathBuf> {
-    let me = std::env::current_exe().context("eigener Pfad nicht ermittelbar")?;
-    let dir = me.parent().context("eigenes Verzeichnis nicht ermittelbar")?;
+    let me = std::env::current_exe().with_context(|| t("the path of this program cannot be determined"))?;
+    let dir = me.parent().with_context(|| t("the folder of this program cannot be determined"))?;
     let app = dir.join(APP);
     if !app.is_file() {
         bail!(
-            "{} nicht gefunden neben {} – zuerst `cargo build --release -p llmc-app` bauen",
-            APP,
-            dir.display()
+            "{}",
+            fp("{app} was not found next to {folder} – build it first with `cargo build --release -p llmc-app`", &[("app", APP), ("folder", &dir.display().to_string())])
         );
     }
     Ok(app)
@@ -36,11 +36,11 @@ pub fn run_ui(json: bool) -> Result<i32> {
         // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP: kein Konsolenfenster, Strg+C im Terminal beendet die App nicht.
         cmd.creation_flags(0x0000_0008 | 0x0000_0200);
     }
-    let child = cmd.spawn().with_context(|| format!("{} lässt sich nicht starten", app.display()))?;
+    let child = cmd.spawn().with_context(|| fp("{app} cannot be started", &[("app", &app.display().to_string())]))?;
     if json {
         ui::print_json(&serde_json::json!({ "started": app, "pid": child.id() }))?;
     } else {
-        println!("{} {}", ui::green("LLM Craft gestartet:"), app.display());
+        println!("{} {}", ui::green(t("LLM Craft started:")), app.display());
     }
     Ok(0)
 }
@@ -48,17 +48,17 @@ pub fn run_ui(json: bool) -> Result<i32> {
 pub fn install_shortcut(remove: bool, desktop: bool, start_menu: bool, json: bool) -> Result<i32> {
     let app = app_path()?;
     if cfg!(debug_assertions) || app.components().any(|c| c.as_os_str() == "debug") {
-        eprintln!("{}", ui::yellow("Hinweis: Die Verknüpfung zeigt auf einen Debug-Build; für den Alltag `cargo build --release` nehmen."));
+        eprintln!("{}", ui::yellow(t("Note: the shortcut points to a debug build; use `cargo build --release` for everyday use.")));
     }
     let done = platform::shortcuts(&app, remove, desktop, start_menu)?;
     if json {
         ui::print_json(&serde_json::json!({ "removed": remove, "paths": done }))?;
     } else if done.is_empty() {
-        println!("Nichts zu tun.");
+        println!("{}", t("Nothing to do."));
     } else {
         for p in &done {
-            let verb = if remove { "entfernt" } else { "angelegt" };
-            println!("{} {}", ui::green(&format!("{verb}:")), p.display());
+            let verb = if remove { t("removed:") } else { t("created:") };
+            println!("{} {}", ui::green(verb), p.display());
         }
     }
     Ok(0)
@@ -75,10 +75,10 @@ mod platform {
         let out = Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", &format!("[Environment]::GetFolderPath('{name}')")])
             .output()
-            .context("PowerShell nicht gefunden")?;
+            .context("PowerShell was not found")?;
         let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
         if s.is_empty() {
-            bail!("Ordner {name} nicht ermittelbar");
+            bail!("the folder {name} cannot be determined");
         }
         Ok(PathBuf::from(s))
     }
@@ -97,9 +97,9 @@ mod platform {
             .env("LLMC_LNK", lnk)
             .env("LLMC_TARGET", target)
             .status()
-            .context("PowerShell nicht gefunden")?;
+            .context("PowerShell was not found")?;
         if !status.success() {
-            bail!("Verknüpfung {} konnte nicht angelegt werden", lnk.display());
+            bail!("the shortcut {} could not be created", lnk.display());
         }
         Ok(())
     }
@@ -116,7 +116,7 @@ mod platform {
         for lnk in places {
             if remove {
                 if lnk.exists() {
-                    std::fs::remove_file(&lnk).with_context(|| format!("{} nicht löschbar", lnk.display()))?;
+                    std::fs::remove_file(&lnk).with_context(|| format!("{} cannot be deleted", lnk.display()))?;
                     done.push(lnk);
                 }
             } else {
@@ -136,12 +136,12 @@ mod platform {
     /// Ein Eintrag nach freedesktop.org: erscheint im Anwendungsmenü.
     pub fn shortcuts(app: &Path, remove: bool, desktop: bool, start_menu: bool) -> Result<Vec<PathBuf>> {
         let entry = format!(
-            "[Desktop Entry]\nType=Application\nName=LLM Craft\nComment=Lokale Sprachmodelle\nExec=\"{}\"\nTerminal=false\nCategories=Development;Utility;\n",
+            "[Desktop Entry]\nType=Application\nName=LLM Craft\nComment=Local language models\nComment[de]=Lokale Sprachmodelle\nExec=\"{}\"\nTerminal=false\nCategories=Development;Utility;\n",
             app.display()
         );
         let mut places = Vec::new();
         if start_menu {
-            places.push(dirs::data_dir().context("Datenverzeichnis fehlt")?.join("applications").join("llmcraft.desktop"));
+            places.push(dirs::data_dir().context("the data folder is missing")?.join("applications").join("llmcraft.desktop"));
         }
         if desktop {
             if let Some(d) = dirs::desktop_dir() {
@@ -178,6 +178,6 @@ mod platform {
     use std::path::{Path, PathBuf};
 
     pub fn shortcuts(_app: &Path, _remove: bool, _desktop: bool, _start_menu: bool) -> Result<Vec<PathBuf>> {
-        bail!("unter macOS gibt es noch kein App-Bundle; `llmcraft-cli ui` startet die App")
+        bail!("there is no app bundle on macOS yet; `llmcraft-cli ui` starts the app")
     }
 }

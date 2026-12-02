@@ -2,268 +2,138 @@
 //! Hugging-Face-Repo), seinen GGUF-Kopf lesen und den Speicherbedarf schätzen.
 
 use crate::ui;
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::Result;
 use clap::Args;
-use llmc_core::{human_bytes, Fact};
-use llmc_gguf::{GgufHeader, KvType, ModelSummary};
-use llmc_hub::{Hub, Variant};
-use llmc_hw::{FitInput, FitReport, Verdict};
-use serde::Serialize;
-use std::path::PathBuf;
+use llmc_commands::{Ctx, HwSnapshot};
+use llmc_core::{Fact, human_bytes};
+use llmc_gguf::KvType;
+use llmc_hw::Verdict;
+use llmc_l10n::{fp, t};
 
 #[derive(Args)]
 pub struct TargetArgs {
-    /// GGUF-Datei, lokales Modell (z. B. llmcraft/name) oder Hugging-Face-Repo (besitzer/name)
+    /// A GGUF file, a local model (e.g. llmcraft/name) or a Hugging Face repo (owner/name)
     pub target: String,
-    /// Bei einem Repo: Quantisierung wählen (Vorgabe: Q4_K_M)
+    /// For a repo: the quantization (default: Q4_K_M)
     #[arg(long, conflicts_with = "file")]
     pub quant: Option<String>,
-    /// Bei einem Repo: genaue Datei
+    /// For a repo: the exact file
     #[arg(long)]
     pub file: Option<String>,
 }
 
 #[derive(Args)]
 pub struct FitArgs {
-    /// Kontextlänge in Tokens
+    /// Context length in tokens
     #[arg(long, default_value_t = llmc_engine::DEFAULT_CONTEXT)]
     pub ctx: u32,
-    /// Datentyp des KV-Caches: f16, q8_0, q4_0
-    #[arg(long, default_value = "f16", value_parser = parse_kv)]
-    pub kv: KvType,
+    /// Data type of the KV cache: f16, q8_0, q4_0
+    #[arg(long, default_value = "f16", value_parser = ["f16", "q8_0", "q4_0"])]
+    pub kv: String,
 }
 
-fn parse_kv(s: &str) -> Result<KvType, String> {
-    KvType::parse(s).ok_or_else(|| "erlaubt: f16, q8_0, q4_0".into())
-}
-
-pub enum Resolved {
-    Local { path: PathBuf, header: GgufHeader, weights: u64 },
-    Remote { variant: Variant, header: GgufHeader },
-}
-
-impl Resolved {
-    pub fn header(&self) -> &GgufHeader {
-        match self {
-            Resolved::Local { header, .. } | Resolved::Remote { header, .. } => header,
-        }
-    }
-    pub fn weights(&self) -> u64 {
-        match self {
-            Resolved::Local { weights, .. } => *weights,
-            Resolved::Remote { variant, .. } => variant.total_size(),
-        }
-    }
-    pub fn source(&self) -> String {
-        match self {
-            Resolved::Local { path, .. } => path.display().to_string(),
-            Resolved::Remote { variant, .. } => format!("{}/{} (Hugging Face)", variant.repo, variant.display_name()),
-        }
+/// Die Inferenz-GPU mit ihrem freien Speicher, als eine Zeile.
+pub fn gpu_label(hw: &HwSnapshot) -> String {
+    match llmc_commands::fit::gpu_line(hw) {
+        Some((gpu, free, total)) => fp("{gpu}: {free} free of {total}", &[("gpu", &gpu), ("free", &free), ("total", &total)]),
+        None => fp("no GPU found ({reason})", &[("reason", hw.vram_free.note.as_deref().unwrap_or_default())]),
     }
 }
 
-const BACKENDS: [&str; 4] = ["llmcraft/", "llamacpp/", "ollama/", "lmstudio/"];
-
-/// Siehe [`llmc_hub::pick_variant`].
-pub fn pick_variant(variants: &[Variant], quant: Option<&str>, file: Option<&str>) -> Result<Variant> {
-    llmc_hub::pick_variant(variants, quant, file).map_err(|e| anyhow!(e))
-}
-
-pub async fn resolve(t: &TargetArgs) -> Result<Resolved> {
-    let path = PathBuf::from(&t.target);
-    if path.is_file() {
-        return local(path);
+pub fn verdict_colored(v: Verdict) -> String {
+    let label = t(v.label());
+    match v {
+        Verdict::Fits => ui::green(label),
+        Verdict::Tight | Verdict::PartialCpu => ui::yellow(label),
+        Verdict::TooLarge => ui::red(label),
+        Verdict::NotEstimable => ui::dim(label),
     }
-    let is_backend_name = BACKENDS.iter().any(|p| t.target.starts_with(p));
-    if !is_backend_name && llmc_hub::validate_repo(&t.target).is_ok() {
-        let hub = Hub::new();
-        let variants = hub.variants(&t.target).await?;
-        let variant = pick_variant(&variants, t.quant.as_deref(), t.file.as_deref())?;
-        let header = hub
-            .remote_header(&variant.repo, &variant.files[0].path)
-            .await
-            .with_context(|| format!("Kopf von {} nicht lesbar", variant.display_name()))?;
-        return Ok(Resolved::Remote { variant, header });
-    }
-    let engine = llmc_engine::Engine::with_defaults();
-    let entry = engine.resolve(&t.target).await.map_err(|e| anyhow!(e))?;
-    match entry.path {
-        Some(p) => local(p),
-        None => bail!(
-            "{} wird von {} verwaltet; dessen Datei kann llmcraft-cli nicht lesen. \
-             Mit einer GGUF-Datei oder einem Hugging-Face-Repo geht es.",
-            entry.full_name(),
-            entry.backend
-        ),
-    }
-}
-
-fn local(path: PathBuf) -> Result<Resolved> {
-    let header = llmc_gguf::read_header_from_file(&path)
-        .with_context(|| format!("{} nicht lesbar", path.display()))?
-        .with_context(|| format!("{} ist keine lesbare GGUF-Datei", path.display()))?;
-    let weights = llmc_engine::gguf_total_size(&path);
-    Ok(Resolved::Local { path, header, weights })
 }
 
 fn row(label: &str, value: String) {
-    println!("  {:<14}{value}", ui::dim(label));
+    println!("  {:<16}{value}", ui::dim(label));
 }
 
 fn fact_s(f: &Fact<String>) -> String {
     f.explain(|s| s.clone())
 }
 
-#[derive(Serialize)]
-struct InfoJson<'a> {
-    source: String,
-    weights_bytes: u64,
-    summary: &'a ModelSummary,
-    metadata: &'a std::collections::BTreeMap<String, llmc_gguf::Value>,
+fn billions(p: u64) -> String {
+    fp("{n} billion parameters", &[("n", &format!("{:.2}", p as f64 / 1e9))])
 }
 
-pub async fn info(t: &TargetArgs, json: bool) -> Result<i32> {
-    let r = resolve(t).await?;
-    let s = r.header().summary();
+pub async fn info(ctx: &Ctx, a: TargetArgs, json: bool) -> Result<i32> {
+    let r = llmc_commands::info(ctx, llmc_commands::TargetArgs { target: a.target, quant: a.quant, file: a.file }).await?;
     if json {
-        ui::print_json(&InfoJson { source: r.source(), weights_bytes: r.weights(), summary: &s, metadata: &r.header().metadata })?;
+        ui::print_json(&r)?;
         return Ok(0);
     }
+    let s = &r.summary;
     println!("{}", ui::bold(&s.name.show(|n| n.clone())));
-    row("Quelle", r.source());
-    row("Architektur", fact_s(&s.architecture));
-    row("Größe", match (s.size_label.get(), s.parameters.get()) {
-        (Some(l), Some(p)) => format!("{l} ({:.2} Mrd. Parameter)", *p as f64 / 1e9),
-        (Some(l), None) => l.clone(),
-        (None, Some(p)) => format!("{:.2} Mrd. Parameter", *p as f64 / 1e9),
-        (None, None) => s.parameters.explain(|p| p.to_string()),
-    });
+    row(t("Source"), r.source.clone());
+    row(t("Architecture"), fact_s(&s.architecture));
+    row(
+        t("Size"),
+        match (s.size_label.get(), s.parameters.get()) {
+            (Some(l), Some(p)) => format!("{l} ({})", billions(*p)),
+            (Some(l), None) => l.clone(),
+            (None, Some(p)) => billions(*p),
+            (None, None) => s.parameters.explain(|p| p.to_string()),
+        },
+    );
     if let Some(e) = s.expert_count.get() {
-        row("Experten", format!("{e} (aktiv: {})", s.expert_used_count));
+        row(t("Experts"), fp("{n} (active: {active})", &[("n", &e.to_string()), ("active", &s.expert_used_count.to_string())]));
     }
-    row("Quantisierung", fact_s(&s.quantization));
-    row("Dateigröße", human_bytes(r.weights()) + &if s.split_count > 1 { format!(" in {} Teilen", s.split_count) } else { String::new() });
-    row("Kontext", s.context_length.explain(|c| format!("{c} Tokens")));
-    row("Schichten", s.layers.explain(|v| v.to_string()));
-    row("Köpfe", format!("{} (KV: {})", s.head_count, s.head_count_kv.explain(|v| v.to_string())));
-    row("KV-Cache", s.kv_bytes_per_token_f16.explain(|b| format!("{} pro Token (f16)", human_bytes(*b as u64))));
-    row("Chat-Vorlage", if s.has_chat_template { "vorhanden".into() } else { ui::yellow("fehlt – Chat nur mit eigener Vorlage") });
-    row("Lizenz", fact_s(&s.license));
+    row(t("Quantization"), fact_s(&s.quantization));
+    let mut size = human_bytes(r.weights_bytes);
+    if s.split_count > 1 {
+        size.push(' ');
+        size.push_str(&fp("in {n} parts", &[("n", &s.split_count.to_string())]));
+    }
+    row(t("File size"), size);
+    row(t("Context"), s.context_length.explain(|c| fp("{n} tokens", &[("n", &c.to_string())])));
+    row(t("Layers"), s.layers.explain(|v| v.to_string()));
+    row(t("Heads"), format!("{} (KV: {})", s.head_count, s.head_count_kv.explain(|v| v.to_string())));
+    row(t("KV cache"), s.kv_bytes_per_token_f16.explain(|b| fp("{size} per token (f16)", &[("size", &human_bytes(*b as u64))])));
+    row(t("Chat template"), if s.has_chat_template { t("present").into() } else { ui::yellow(t("missing – chat only with your own template")) });
+    row(t("Licence"), fact_s(&s.license));
     Ok(0)
 }
 
-pub struct HwSnapshot {
-    pub gpu_label: String,
-    pub vram_free: Fact<u64>,
-    pub ram_available: Fact<u64>,
-}
-
-pub fn hw_snapshot() -> HwSnapshot {
-    let report = llmc_hw::gpus();
-    let mem = llmc_hw::memory();
-    match report.primary() {
-        Some(g) => HwSnapshot {
-            gpu_label: format!(
-                "{}: {} frei von {}",
-                g.name,
-                g.vram_free_bytes().explain(|b| human_bytes(*b)),
-                g.vram_total_bytes.show(|b| human_bytes(*b))
-            ),
-            vram_free: g.vram_free_bytes(),
-            ram_available: mem.available_bytes,
-        },
-        None => HwSnapshot {
-            gpu_label: format!("keine GPU erkannt ({})", report.note.clone().unwrap_or_default()),
-            vram_free: Fact::unknown(format!("keine GPU erkannt: {}", report.note.unwrap_or_default())),
-            ram_available: mem.available_bytes,
-        },
-    }
-}
-
-pub fn estimate(summary: &ModelSummary, weights: u64, fit: &FitArgs, hw: &HwSnapshot) -> FitReport {
-    llmc_hw::estimate(&FitInput {
-        weights_bytes: weights,
-        kv_bytes_per_token: summary.kv_bytes_per_token(fit.kv),
-        context_length: fit.ctx as u64,
-        vram_free_bytes: hw.vram_free.clone(),
-        ram_available_bytes: hw.ram_available.clone(),
-    })
-}
-
-pub fn verdict_colored(v: Verdict) -> String {
-    match v {
-        Verdict::Fits => ui::green(v.label()),
-        Verdict::Tight | Verdict::PartialCpu => ui::yellow(v.label()),
-        Verdict::TooLarge => ui::red(v.label()),
-        Verdict::NotEstimable => ui::dim(v.label()),
-    }
-}
-
-#[derive(Serialize)]
-struct FitJson {
-    source: String,
-    context_length: u32,
-    kv_type: KvType,
-    gpu: String,
-    report: FitReport,
-}
-
-pub async fn fit(t: &TargetArgs, fit: &FitArgs, json: bool) -> Result<i32> {
-    let r = resolve(t).await?;
-    let s = r.header().summary();
-    let hw = hw_snapshot();
-    let rep = estimate(&s, r.weights(), fit, &hw);
+pub async fn fit(ctx: &Ctx, a: TargetArgs, f: FitArgs, json: bool) -> Result<i32> {
+    let args = llmc_commands::FitArgs { target: a.target, quant: a.quant, file: a.file, context_length: Some(f.ctx), kv: Some(f.kv.clone()) };
+    // Kopf und Schätzung in einem Befehl; den Namen liefert `model.info` aus demselben Kopf.
+    let info = llmc_commands::info(ctx, llmc_commands::TargetArgs { target: args.target.clone(), quant: args.quant.clone(), file: args.file.clone() }).await?;
+    let r = llmc_commands::fit(ctx, args).await?;
     if json {
-        ui::print_json(&FitJson { source: r.source(), context_length: fit.ctx, kv_type: fit.kv, gpu: hw.gpu_label, report: rep })?;
+        ui::print_json(&r)?;
         return Ok(0);
     }
-    let kv_name = format!("{:?}", fit.kv).to_ascii_lowercase();
-    println!("{} {}", ui::bold(&s.name.show(|n| n.clone())), ui::dim(&format!("({})", s.quantization)));
-    row("Quelle", r.source());
-    row("Gewichte", human_bytes(rep.weights_bytes));
-    row("KV-Cache", rep.kv_cache_bytes.explain(|b| format!("{} ({} Tokens, {kv_name})", human_bytes(*b), fit.ctx)));
-    row("Puffer", rep.overhead_bytes.explain(|b| human_bytes(*b)));
-    row("Gesamt", rep.total_bytes.explain(|b| human_bytes(*b)));
-    row("GPU", hw.gpu_label.clone());
-    row("Ergebnis", verdict_colored(rep.verdict));
+    let rep = &r.report;
+    println!("{} {}", ui::bold(&info.summary.name.show(|n| n.clone())), ui::dim(&format!("({})", info.summary.quantization)));
+    row(t("Source"), r.source.clone());
+    row(t("Weights"), human_bytes(rep.weights_bytes));
+    row(
+        t("KV cache"),
+        rep.kv_cache_bytes.explain(|b| fp("{size} ({n} tokens, {kv})", &[("size", &human_bytes(*b)), ("n", &r.context_length.to_string()), ("kv", &f.kv)])),
+    );
+    row(t("Buffers"), rep.overhead_bytes.explain(|b| human_bytes(*b)));
+    row(t("Total"), rep.total_bytes.explain(|b| human_bytes(*b)));
+    row(t("GPU"), gpu_label(&r.hardware));
+    row(t("Result"), verdict_colored(rep.verdict));
     if let Some(reason) = &rep.reason {
         row("", ui::dim(reason));
     }
     if matches!(rep.verdict, Verdict::Tight | Verdict::PartialCpu | Verdict::TooLarge) {
         println!();
-        println!("{}", ui::dim("Was hilft:"));
-        if fit.ctx > 4096 {
-            println!("{}", ui::dim(&format!("  · kürzerer Kontext, z. B. --ctx {}", fit.ctx / 2)));
+        println!("{}", ui::dim(t("What helps:")));
+        if r.context_length > 4096 {
+            println!("{}", ui::dim(&fp("  · a shorter context, e.g. --ctx {n}", &[("n", &(r.context_length / 2).to_string())])));
         }
-        if fit.kv == KvType::F16 {
-            println!("{}", ui::dim("  · quantisierter KV-Cache: --kv q8_0 (halbiert den Cache)"));
+        if r.kv_type == KvType::F16 {
+            println!("{}", ui::dim(t("  · a quantized KV cache: --kv q8_0 (halves the cache)")));
         }
-        println!("{}", ui::dim("  · kleinere Quantisierung (`llmcraft-cli files <repo>` zeigt alle)"));
+        println!("{}", ui::dim(t("  · a smaller quantization (`llmcraft-cli files <repo>` shows all)")));
     }
     Ok(0)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use llmc_hub::RemoteFile;
-
-    fn v(name: &str, quant: &str, size: u64) -> Variant {
-        Variant {
-            repo: "a/b".into(),
-            quant: Some(quant.into()),
-            files: vec![RemoteFile { path: name.into(), size, sha256: None }],
-            auxiliary: None,
-        }
-    }
-
-    #[test]
-    fn picks_q4_k_m_by_default_and_falls_back_sensibly() {
-        let all = vec![v("a-Q8_0.gguf", "Q8_0", 100), v("a-Q4_K_M.gguf", "Q4_K_M", 60), v("a-Q2_K.gguf", "Q2_K", 30)];
-        assert_eq!(pick_variant(&all, None, None).unwrap().quant.as_deref(), Some("Q4_K_M"));
-        let no_q4 = vec![v("a-Q8_0.gguf", "Q8_0", 100), v("a-Q5_K_M.gguf", "Q5_K_M", 70), v("a-Q4_K_S.gguf", "Q4_K_S", 57)];
-        assert_eq!(pick_variant(&no_q4, None, None).unwrap().quant.as_deref(), Some("Q4_K_S"));
-        assert!(pick_variant(&all, Some("Q6_K"), None).is_err());
-        assert_eq!(pick_variant(&all, None, Some("a-Q2_K.gguf")).unwrap().quant.as_deref(), Some("Q2_K"));
-    }
 }

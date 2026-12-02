@@ -1,7 +1,9 @@
 //! `llmcraft-cli`: die Kommandozeile von LLM Craft.
 //!
 //! Jeder Befehl kann mit `--json` maschinenlesbar antworten, damit Skripte und
-//! Agenten dasselbe tun können wie ein Mensch.
+//! Agenten dasselbe tun können wie ein Mensch. Die Arbeit machen die Befehle
+//! aus `llmc-commands`; hier werden sie nur aufgerufen und ihr Ergebnis für
+//! Menschen dargestellt.
 
 mod doctor;
 mod hub;
@@ -9,15 +11,19 @@ mod launch;
 mod models;
 mod run;
 mod serve;
+mod store;
 mod target;
 mod ui;
 
 use clap::{Parser, Subcommand};
+use llmc_commands::{Ctx, PullArgs};
+use llmc_l10n::t;
+use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(name = "llmcraft-cli", version, about = "Lokale Sprachmodelle finden, prüfen, laden und ausführen")]
+#[command(name = "llmcraft-cli", version, about = "Find, check, load and run local language models")]
 struct Cli {
-    /// Ausgabe als JSON (bei `run`: ein Ereignis pro Zeile)
+    /// Answer as JSON (for `run`: one event per line)
     #[arg(long, global = true)]
     json: bool,
 
@@ -27,52 +33,52 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Prüft Backends, GPU, Speicher und Modellordner und nennt, was fehlt
+    /// Checks backends, GPU, memory and the model folders and names what is missing
     Doctor,
 
-    /// Zeigt alle Modelle aller Backends
+    /// Shows the models of every backend
     Models {
-        /// Nur dieses Backend (llmcraft, llamacpp, ollama, lmstudio)
+        /// Only this backend (llmcraft, llamacpp, ollama, lmstudio)
         #[arg(long)]
         backend: Option<String>,
     },
 
-    /// Sucht GGUF-Modelle auf Hugging Face
+    /// Searches GGUF models on Hugging Face
     Search {
         query: String,
         #[arg(long, default_value_t = 15)]
         limit: u32,
     },
 
-    /// Zeigt die GGUF-Dateien eines Hugging-Face-Repos mit Hardware-Check
+    /// Shows the GGUF files of a Hugging Face repo with a hardware check
     Files {
-        /// Repo, z. B. bartowski/Qwen2.5-7B-Instruct-GGUF
+        /// The repo, e.g. bartowski/Qwen2.5-7B-Instruct-GGUF
         repo: String,
         #[command(flatten)]
         fit: target::FitArgs,
     },
 
-    /// Lädt ein Modell von Hugging Face herunter (fortsetzbar, mit Prüfsumme)
+    /// Downloads a model from Hugging Face (resumable, with a checksum)
     Pull {
         repo: String,
-        /// Quantisierung, z. B. Q4_K_M (Vorgabe: Q4_K_M, sonst die nächstkleinere)
+        /// The quantization, e.g. Q4_K_M (default: Q4_K_M, otherwise the next smaller one)
         #[arg(long, conflicts_with = "file")]
         quant: Option<String>,
-        /// Genaue Datei im Repo
+        /// The exact file in the repo
         #[arg(long)]
         file: Option<String>,
-        /// Auch herunterladen, wenn der Hardware-Check abrät
+        /// Download even when the hardware check advises against it
         #[arg(long)]
         force: bool,
     },
 
-    /// Liest die Metadaten einer GGUF-Datei (lokal oder auf Hugging Face, ohne Download)
+    /// Reads the metadata of a GGUF file (local or on Hugging Face, without downloading it)
     Info {
         #[command(flatten)]
         target: target::TargetArgs,
     },
 
-    /// Schätzt, ob ein Modell in den Grafikspeicher passt
+    /// Estimates whether a model fits into graphics memory
     Fit {
         #[command(flatten)]
         target: target::TargetArgs,
@@ -80,52 +86,123 @@ enum Cmd {
         fit: target::FitArgs,
     },
 
-    /// Chattet mit einem Modell (ohne --prompt: interaktiv)
+    /// Chats with a model (without --prompt: interactively)
     Run(run::RunArgs),
 
-    /// Startet einen OpenAI-kompatiblen API-Server (nur localhost, außer mit Token)
+    /// Lists, shows and deletes stored chats
+    Chats {
+        #[command(subcommand)]
+        command: Option<store::ChatsCmd>,
+    },
+
+    /// Shows and changes the settings
+    Settings {
+        #[command(subcommand)]
+        command: Option<store::SettingsCmd>,
+    },
+
+    /// The Hugging Face token for gated repos, kept in the system keychain
+    Token {
+        #[command(subcommand)]
+        command: Option<store::TokenCmd>,
+    },
+
+    /// Starts an OpenAI-compatible API server (localhost only, unless a token is set)
     Serve(serve::ServeArgs),
 
-    /// Startet die Desktop-App
+    /// Serves MCP over stdio for AI agents; file access is confined to the given roots
+    Mcp {
+        /// A folder agents may read from (repeatable; at least one is required)
+        #[arg(long = "automation-read-root", required = true, value_name = "DIR")]
+        read_roots: Vec<PathBuf>,
+        /// A folder agents may write to (repeatable; at least one is required)
+        #[arg(long = "automation-write-root", required = true, value_name = "DIR")]
+        write_roots: Vec<PathBuf>,
+    },
+
+    /// Lists every command of the command registry
+    Commands,
+
+    /// Runs a command of the registry with JSON parameters and prints its JSON result
+    Call {
+        /// The command id, e.g. models.list
+        id: String,
+        /// The parameters as JSON; `-` reads them from stdin
+        #[arg(long)]
+        args: Option<String>,
+    },
+
+    /// Starts the desktop app
     Ui,
 
-    /// Legt Verknüpfungen für die Desktop-App an (Desktop und Startmenü)
+    /// Creates shortcuts for the desktop app (desktop and start menu)
     InstallShortcut {
-        /// Verknüpfungen entfernen statt anlegen
+        /// Remove the shortcuts instead of creating them
         #[arg(long)]
         remove: bool,
-        /// Keine Verknüpfung auf dem Desktop
+        /// No shortcut on the desktop
         #[arg(long)]
         no_desktop: bool,
-        /// Kein Eintrag im Startmenü
+        /// No entry in the start menu
         #[arg(long)]
         no_start_menu: bool,
     },
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
     let cli = Cli::parse();
-    let result = match cli.command {
-        Cmd::Doctor => doctor::run(cli.json).await,
-        Cmd::Models { backend } => models::run(backend, cli.json).await,
-        Cmd::Search { query, limit } => hub::search(&query, limit, cli.json).await,
-        Cmd::Files { repo, fit } => hub::files(&repo, &fit, cli.json).await,
-        Cmd::Pull { repo, quant, file, force } => hub::pull(&repo, quant, file, force, cli.json).await,
-        Cmd::Info { target } => target::info(&target, cli.json).await,
-        Cmd::Fit { target, fit } => target::fit(&target, &fit, cli.json).await,
-        Cmd::Run(args) => run::run(args, cli.json).await,
-        Cmd::Serve(args) => serve::run(args, cli.json).await,
-        Cmd::Ui => launch::run_ui(cli.json),
-        Cmd::InstallShortcut { remove, no_desktop, no_start_menu } => {
-            launch::install_shortcut(remove, !no_desktop, !no_start_menu, cli.json)
+
+    // Der MCP-Server hat seine eigene Laufzeit und startet nicht ohne Roots.
+    if let Cmd::Mcp { read_roots, write_roots } = &cli.command {
+        match llmc_mcp::roots(read_roots, write_roots) {
+            Ok(roots) => std::process::exit(llmc_mcp::serve(roots)),
+            Err(e) => {
+                eprintln!("llmcraft-cli mcp: {e}");
+                std::process::exit(2);
+            }
+        }
+    }
+
+    let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("llmcraft-cli: {e}");
+            std::process::exit(1);
         }
     };
+    let code = rt.block_on(run(cli));
+    std::process::exit(code);
+}
+
+async fn run(cli: Cli) -> i32 {
+    let ctx = Ctx::with_defaults();
+    llmc_l10n::set_language(&ctx.settings.get().general.language);
+    let json = cli.json;
+    let result = match cli.command {
+        Cmd::Doctor => doctor::run(&ctx, json).await,
+        Cmd::Models { backend } => models::run(&ctx, backend, json).await,
+        Cmd::Search { query, limit } => hub::search(&ctx, query, limit, json).await,
+        Cmd::Files { repo, fit } => hub::files(&ctx, repo, fit.ctx, fit.kv, json).await,
+        Cmd::Pull { repo, quant, file, force } => hub::pull(&ctx, PullArgs { repo, quant, file, force }, json).await,
+        Cmd::Info { target } => target::info(&ctx, target, json).await,
+        Cmd::Fit { target, fit } => target::fit(&ctx, target, fit, json).await,
+        Cmd::Run(args) => run::run(&ctx, args, json).await,
+        Cmd::Chats { command } => store::chats(&ctx, command, json).await,
+        Cmd::Settings { command } => store::settings(&ctx, command, json).await,
+        Cmd::Token { command } => store::token(&ctx, command, json).await,
+        Cmd::Serve(args) => serve::run(&ctx, args, json).await,
+        Cmd::Commands => store::commands(json),
+        Cmd::Call { id, args } => store::call(&ctx, &id, args).await,
+        Cmd::Ui => launch::run_ui(json),
+        Cmd::InstallShortcut { remove, no_desktop, no_start_menu } => launch::install_shortcut(remove, !no_desktop, !no_start_menu, json),
+        // Oben behandelt, bevor die Laufzeit startet.
+        Cmd::Mcp { .. } => Ok(2),
+    };
     match result {
-        Ok(code) => std::process::exit(code),
+        Ok(code) => code,
         Err(e) => {
-            eprintln!("{} {e:#}", ui::red("Fehler:"));
-            std::process::exit(1);
+            eprintln!("{} {e:#}", ui::red(t("Error:")));
+            1
         }
     }
 }

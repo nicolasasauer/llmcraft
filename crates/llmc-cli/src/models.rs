@@ -2,16 +2,13 @@
 
 use crate::ui;
 use anyhow::Result;
+use llmc_commands::{Ctx, ModelsArgs};
 use llmc_core::human_bytes;
-use llmc_engine::{Engine, ModelState};
+use llmc_engine::ModelState;
+use llmc_l10n::{fp, t};
 
-pub async fn run(backend: Option<String>, json: bool) -> Result<i32> {
-    let engine = Engine::with_defaults();
-    let mut list = engine.list().await;
-    if let Some(b) = &backend {
-        list.models.retain(|m| m.backend == b);
-        list.errors.retain(|(id, _)| id == b);
-    }
+pub async fn run(ctx: &Ctx, backend: Option<String>, json: bool) -> Result<i32> {
+    let list = llmc_commands::models(ctx, ModelsArgs { backend }).await?;
     if json {
         ui::print_json(&list)?;
         return Ok(0);
@@ -22,7 +19,7 @@ pub async fn run(backend: Option<String>, json: bool) -> Result<i32> {
         .map(|m| {
             vec![
                 m.full_name(),
-                if m.state == ModelState::Loaded { ui::green("geladen") } else { String::new() },
+                if m.state == ModelState::Loaded { ui::green(t("loaded")) } else { String::new() },
                 m.parameter_size.show(|s| s.clone()),
                 m.quantization.show(|s| s.clone()),
                 m.disk_bytes.show(|b| human_bytes(*b)),
@@ -32,12 +29,12 @@ pub async fn run(backend: Option<String>, json: bool) -> Result<i32> {
         })
         .collect();
     if rows.is_empty() {
-        println!("Keine Modelle gefunden.");
+        println!("{}", t("No models found."));
     } else {
-        ui::table(&["Modell", "", "Größe", "Quant", "Datei", "Kontext", "Architektur"], &rows);
+        ui::table(&[t("Model"), "", t("Size"), t("Quant"), t("File"), t("Context"), t("Architecture")], &rows);
     }
     for (b, e) in &list.errors {
-        println!("{}", ui::yellow(&format!("{b} nicht erreichbar: {e}")));
+        println!("{}", ui::yellow(&fp("{backend} cannot be reached: {reason}", &[("backend", b), ("reason", e)])));
     }
     Ok(0)
 }

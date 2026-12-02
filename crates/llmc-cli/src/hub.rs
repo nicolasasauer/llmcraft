@@ -1,23 +1,21 @@
 //! `search`, `files`, `pull`: Hugging Face als Modellquelle.
 
-use crate::target::{estimate, hw_snapshot, pick_variant, verdict_colored, FitArgs};
+use crate::target::{gpu_label, verdict_colored};
 use crate::ui;
-use anyhow::{bail, Context, Result};
+use anyhow::Result;
 use indicatif::{ProgressBar, ProgressStyle};
+use llmc_commands::{Ctx, FilesArgs, Progress, PullArgs, SearchArgs};
 use llmc_core::human_bytes;
-use llmc_hub::Hub;
-use llmc_hw::{FitReport, Verdict};
-use serde::Serialize;
-use std::path::PathBuf;
+use llmc_l10n::{fp, t};
 
-pub async fn search(query: &str, limit: u32, json: bool) -> Result<i32> {
-    let hits = Hub::new().search(query, limit).await?;
+pub async fn search(ctx: &Ctx, query: String, limit: u32, json: bool) -> Result<i32> {
+    let hits = llmc_commands::search(ctx, SearchArgs { query: query.clone(), limit }).await?;
     if json {
         ui::print_json(&hits)?;
         return Ok(0);
     }
     if hits.is_empty() {
-        println!("Keine GGUF-Repos zu {query:?} gefunden.");
+        println!("{}", fp("No GGUF repos found for {query}.", &[("query", &format!("{query:?}"))]));
         return Ok(0);
     }
     let rows: Vec<Vec<String>> = hits
@@ -29,81 +27,46 @@ pub async fn search(query: &str, limit: u32, json: bool) -> Result<i32> {
                 h.downloads.to_string(),
                 h.likes.to_string(),
                 h.last_modified.as_deref().map(|d| d.chars().take(10).collect()).unwrap_or_default(),
-                if gated { ui::yellow("geschützt") } else { String::new() },
+                if gated { ui::yellow(t("gated")) } else { String::new() },
             ]
         })
         .collect();
-    ui::table(&["Repo", "Downloads", "Likes", "Geändert", ""], &rows);
+    ui::table(&[t("Repo"), t("Downloads"), t("Likes"), t("Changed"), ""], &rows);
     println!();
-    println!("{}", ui::dim("Weiter mit: llmcraft-cli files <repo>"));
+    println!("{}", ui::dim(t("Next: llmcraft-cli files <repo>")));
     Ok(0)
 }
 
-#[derive(Serialize)]
-struct FileRow {
-    quant: Option<String>,
-    files: Vec<String>,
-    size_bytes: u64,
-    auxiliary: Option<String>,
-    fit: Option<FitReport>,
-}
-
-pub async fn files(repo: &str, fit: &FitArgs, json: bool) -> Result<i32> {
-    let hub = Hub::new();
-    let variants = hub.variants(repo).await?;
-    if variants.is_empty() {
-        bail!("{repo} enthält keine GGUF-Dateien");
-    }
-    // Der KV-Cache pro Token ist für alle Quantisierungen eines Modells gleich:
-    // ein Kopf (der Vorgabe-Variante) reicht für die ganze Liste.
-    let summary = match pick_variant(&variants, None, None) {
-        Ok(v) => Some(hub.remote_header(repo, &v.files[0].path).await.map(|h| h.summary())),
-        Err(_) => None,
-    };
-    let hw = hw_snapshot();
-    let header_note = match &summary {
-        Some(Err(e)) => Some(format!("GGUF-Kopf nicht lesbar: {e}")),
-        _ => None,
-    };
-    let rows: Vec<FileRow> = variants
-        .iter()
-        .map(|v| FileRow {
-            quant: v.quant.clone(),
-            files: v.files.iter().map(|f| f.path.clone()).collect(),
-            size_bytes: v.total_size(),
-            auxiliary: v.auxiliary.clone(),
-            fit: match (&summary, &v.auxiliary) {
-                (Some(Ok(s)), None) => Some(estimate(s, v.total_size(), fit, &hw)),
-                _ => None,
-            },
-        })
-        .collect();
-
+pub async fn files(ctx: &Ctx, repo: String, context_length: u32, kv: String, json: bool) -> Result<i32> {
+    let r = llmc_commands::files(ctx, FilesArgs { repo, context_length: Some(context_length), kv: Some(kv) }).await?;
     if json {
-        ui::print_json(&rows)?;
+        ui::print_json(&r)?;
         return Ok(0);
     }
-    if let Some(Ok(s)) = &summary {
-        println!(
-            "{} {}",
-            ui::bold(&s.name.show(|n| n.clone())),
-            ui::dim(&format!("· {} · Kontext bis {}", s.architecture, s.context_length.show(|c| c.to_string())))
+    if let Some(s) = &r.summary {
+        let detail = fp(
+            "· {architecture} · context up to {context}",
+            &[("architecture", &s.architecture.to_string()), ("context", &s.context_length.show(|c| c.to_string()))],
         );
+        println!("{} {}", ui::bold(&s.name.show(|n| n.clone())), ui::dim(&detail));
     }
-    println!("{}", ui::dim(&format!("Hardware-Check für {} Tokens Kontext · {}", fit.ctx, hw.gpu_label)));
-    if let Some(n) = header_note {
-        println!("{}", ui::yellow(&n));
+    let check = fp("Hardware check for {n} tokens of context · {gpu}", &[("n", &r.context_length.to_string()), ("gpu", &gpu_label(&r.hardware))]);
+    println!("{}", ui::dim(&check));
+    if let Some(e) = &r.summary_error {
+        println!("{}", ui::yellow(&fp("The GGUF header cannot be read, so there is no hardware check: {reason}", &[("reason", e)])));
     }
     println!();
-    let table: Vec<Vec<String>> = rows
+    let table: Vec<Vec<String>> = r
+        .variants
         .iter()
-        .map(|r| {
-            let name = r.files[0].rsplit('/').next().unwrap_or(&r.files[0]).to_string();
+        .map(|row| {
+            let first = row.files.first().map(String::as_str).unwrap_or_default();
+            let name = first.rsplit('/').next().unwrap_or(first).to_string();
             vec![
-                r.quant.clone().unwrap_or_else(|| "?".into()),
-                human_bytes(r.size_bytes),
-                if r.files.len() > 1 { format!("{} Teile", r.files.len()) } else { String::new() },
-                match (&r.fit, &r.auxiliary) {
+                row.quant.clone().unwrap_or_else(|| "?".into()),
+                human_bytes(row.size_bytes),
+                if row.files.len() > 1 { fp("{n} parts", &[("n", &row.files.len().to_string())]) } else { String::new() },
+                match (&row.fit, &row.auxiliary) {
                     (_, Some(kind)) => ui::dim(kind),
                     (Some(f), None) => verdict_colored(f.verdict),
                     (None, None) => ui::dim("—"),
@@ -112,70 +75,58 @@ pub async fn files(repo: &str, fit: &FitArgs, json: bool) -> Result<i32> {
             ]
         })
         .collect();
-    ui::table(&["Quant", "Größe", "", "Passt?", "Datei"], &table);
+    ui::table(&[t("Quant"), t("Size"), "", t("Fits?"), t("File")], &table);
     println!();
-    println!("{}", ui::dim(&format!("Herunterladen: llmcraft-cli pull {repo} --quant <Quant>")));
+    println!("{}", ui::dim(&fp("Download: llmcraft-cli pull {repo} --quant <Quant>", &[("repo", &r.repo)])));
     Ok(0)
 }
 
-#[derive(Serialize)]
-struct PullJson {
-    model: String,
-    files: Vec<PathBuf>,
-    fit: FitReport,
-}
-
-pub async fn pull(repo: &str, quant: Option<String>, file: Option<String>, force: bool, json: bool) -> Result<i32> {
-    let hub = Hub::new();
-    let variants = hub.variants(repo).await?;
-    let variant = pick_variant(&variants, quant.as_deref(), file.as_deref())?;
-    let header = hub.remote_header(repo, &variant.files[0].path).await.context("GGUF-Kopf nicht lesbar")?;
-    let summary = header.summary();
-    let hw = hw_snapshot();
-    let fit_args = FitArgs { ctx: llmc_engine::DEFAULT_CONTEXT, kv: Default::default() };
-    let report = estimate(&summary, variant.total_size(), &fit_args, &hw);
-
+pub async fn pull(ctx: &Ctx, args: PullArgs, json: bool) -> Result<i32> {
+    let plan = llmc_commands::pull_plan(ctx, &args).await?;
     if !json {
         println!(
             "{} {} · {} · {}",
-            ui::bold(&summary.name.show(|n| n.clone())),
-            ui::dim(&format!("({})", variant.quant.clone().unwrap_or_else(|| "?".into()))),
-            human_bytes(variant.total_size()),
-            verdict_colored(report.verdict)
+            ui::bold(&plan.summary.name.show(|n| n.clone())),
+            ui::dim(&format!("({})", plan.variant.quant.clone().unwrap_or_else(|| "?".into()))),
+            human_bytes(plan.variant.total_size()),
+            verdict_colored(plan.fit.verdict)
         );
-        if let Some(r) = &report.reason {
+        if let Some(r) = &plan.fit.reason {
             println!("{}", ui::dim(r));
         }
     }
-    if report.verdict == Verdict::TooLarge && !force {
-        bail!("das Modell passt weder in Grafik- noch Arbeitsspeicher; mit --force trotzdem laden");
-    }
 
-    let mut done = Vec::new();
-    for f in &variant.files {
-        let dest = llmc_hub::local_path(repo, &f.path).map_err(anyhow::Error::msg)?;
-        let pb = if json { ProgressBar::hidden() } else { ProgressBar::new(f.size) };
-        pb.set_style(
-            ProgressStyle::with_template("{msg:30!} {bar:30} {bytes}/{total_bytes} {bytes_per_sec} · noch {eta}")
-                .unwrap()
-                .progress_chars("█▓░"),
-        );
-        pb.set_message(dest.file_name().unwrap().to_string_lossy().into_owned());
-        let path = hub
-            .download(repo, f, &dest, |have, _| pb.set_position(have))
-            .await
-            .with_context(|| format!("Download von {} fehlgeschlagen", f.path))?;
-        pb.finish();
-        done.push(path);
+    let pb = if json { ProgressBar::hidden() } else { ProgressBar::new(plan.variant.total_size()) };
+    if let Ok(style) = ProgressStyle::with_template("{msg:30!} {bar:30} {bytes}/{total_bytes} {bytes_per_sec} · {eta}") {
+        pb.set_style(style.progress_chars("█▓░"));
     }
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let ctx = ctx.clone().with_progress(tx);
+    let bar = pb.clone();
+    let show = tokio::spawn(async move {
+        while let Some(p) = rx.recv().await {
+            if let Progress::Bytes { done, note, .. } = p {
+                bar.set_position(done);
+                if let Some(n) = note {
+                    bar.set_message(n);
+                }
+            }
+        }
+    });
+    let result = llmc_commands::pull_planned(&ctx, plan, args.force).await;
+    drop(ctx);
+    let _ = show.await;
+    pb.finish();
+    let result = result?;
 
-    let model = format!("{}/{}", llmc_engine::NATIVE, llmc_hub::model_id(&done[0]));
     if json {
-        ui::print_json(&PullJson { model, files: done, fit: report })?;
+        ui::print_json(&result)?;
     } else {
         println!();
-        println!("{} {}", ui::green("Fertig:"), done[0].display());
-        println!("{}", ui::dim(&format!("Starten mit: llmcraft-cli run {model}")));
+        if let Some(first) = result.files.first() {
+            println!("{} {}", ui::green(t("Done:")), first.display());
+        }
+        println!("{}", ui::dim(&fp("Start with: llmcraft-cli run {model}", &[("model", &result.model)])));
     }
     Ok(0)
 }

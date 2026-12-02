@@ -9,6 +9,7 @@ repository.workspace = true
 [dependencies]
 llmc-core.workspace = true
 llmc-engine.workspace = true
+llmc-gguf.workspace = true
 llmc-hub.workspace = true
 llmc-hw.workspace = true
 llmc-web.workspace = true

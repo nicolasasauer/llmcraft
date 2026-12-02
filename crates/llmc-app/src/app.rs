@@ -2,6 +2,7 @@
 //! Bereichs und die Statusleiste mit Grafikspeicher und Backends.
 
 use crate::library::Library;
+use crate::monitor::{MonitorView, Recorder};
 use crate::state::{Loadable, Shared};
 use crate::system::System;
 use crate::workbench::Workbench;
@@ -26,10 +27,11 @@ pub enum View {
     #[default]
     Library,
     Workbench,
+    Monitor,
     System,
 }
 
-/// Hardware-Stand, alle zwei Sekunden neu gelesen.
+/// Hardware-Stand aus der jüngsten Messung des Monitors (jede Sekunde).
 #[derive(Clone)]
 pub struct Hardware {
     pub gpus: GpuReport,
@@ -46,6 +48,10 @@ pub struct Core {
     pub models: Shared<Loadable<ListResult>>,
     pub health: Shared<Loadable<Vec<BackendHealth>>>,
     pub hw: Shared<Option<Hardware>>,
+    /// Misst CPU, GPU und Speicher jede Sekunde und hält 15 Minuten vor.
+    pub monitor: Arc<llmc_hw::Monitor>,
+    /// Laufende Aufzeichnung der Messungen, falls gestartet.
+    pub recorder: Shared<Option<Recorder>>,
 }
 
 impl Core {
@@ -80,6 +86,7 @@ pub struct App {
     view: View,
     library: Library,
     workbench: Workbench,
+    monitor: MonitorView,
     system: System,
 }
 
@@ -93,6 +100,21 @@ impl App {
                 .build()
                 .expect("Tokio-Laufzeit"),
         );
+        let hw: Shared<Option<Hardware>> = Shared::default();
+        let recorder: Shared<Option<Recorder>> = Shared::default();
+        let monitor = {
+            let (hw, recorder, ctx) = (hw.clone(), recorder.clone(), ctx.clone());
+            llmc_hw::Monitor::start_with(Duration::from_secs(1), crate::monitor::CAPACITY, move |s| {
+                hw.set(Some(Hardware {
+                    gpus: GpuReport { gpus: s.gpus.iter().map(|g| g.gpu.clone()).collect(), note: s.note.clone() },
+                    memory: s.memory.clone(),
+                }));
+                if let Some(r) = recorder.lock().as_mut() {
+                    r.write(s);
+                }
+                ctx.request_repaint();
+            })
+        };
         let core = Core {
             ctx: ctx.clone(),
             rt,
@@ -100,17 +122,19 @@ impl App {
             hub: llmc_hub::Hub::new(),
             models: Shared::default(),
             health: Shared::default(),
-            hw: Shared::default(),
+            hw,
+            monitor: Arc::new(monitor),
+            recorder,
         };
         core.refresh_models();
         core.refresh_health();
-        spawn_hardware_watch(core.hw.clone(), ctx);
 
         let mut env = RootEnv::default();
         env.mode = craft::theme::ModeChoice::System;
         App {
             library: Library::new(core.clone()),
             workbench: Workbench::new(core.clone()),
+            monitor: MonitorView::new(core.clone()),
             system: System::new(core.clone()),
             core,
             env,
@@ -120,7 +144,12 @@ impl App {
 
     fn options_bar(&mut self, ui: &mut Ui) {
         let entries =
-            [Entry::new(View::Library, "Bibliothek"), Entry::new(View::Workbench, "Chat"), Entry::new(View::System, "System")];
+            [
+                Entry::new(View::Library, "Bibliothek"),
+                Entry::new(View::Workbench, "Chat"),
+                Entry::new(View::Monitor, "Monitor"),
+                Entry::new(View::System, "System"),
+            ];
         ui.horizontal(|ui| {
             Segmented::new("Bereich", Bind::bound(&mut self.view), &entries).show(ui);
             ui.add_space(12.0);
@@ -184,21 +213,10 @@ impl App {
         match self.view {
             View::Library => self.library.ui(ui),
             View::Workbench => self.workbench.ui(ui),
+            View::Monitor => self.monitor.ui(ui),
             View::System => self.system.ui(ui),
         }
     }
-}
-
-/// Liest GPU und RAM alle zwei Sekunden in einem eigenen Thread.
-fn spawn_hardware_watch(hw: Shared<Option<Hardware>>, ctx: Context) {
-    std::thread::Builder::new()
-        .name("llmcraft-hw".into())
-        .spawn(move || loop {
-            hw.set(Some(Hardware { gpus: llmc_hw::gpus(), memory: llmc_hw::memory() }));
-            ctx.request_repaint();
-            std::thread::sleep(Duration::from_secs(2));
-        })
-        .expect("Hardware-Thread");
 }
 
 impl ShellApp for App {

@@ -5,12 +5,18 @@
 //!
 //! Der Server bleibt für Folgefragen mit denselben Ladeoptionen am Leben und
 //! wird beim Beenden gestoppt.
+//!
+//! Bewusst genau **ein** `llama-server`: Dieses Backend ist für die GPU da,
+//! und zwei Server teilten sich den Grafikspeicher ohne voneinander zu
+//! wissen. Ein anderes Modell ersetzt das laufende. Vorwärmen und Entladen
+//! gehen, eine Haltedauer (`keep_alive`) und Anheften nicht: sie werden mit
+//! Grund abgelehnt. Mehrere Modelle gleichzeitig hält die eigene Engine.
 
-use crate::sse::{base_metrics, pump_openai};
+use crate::sse::{base_metrics, openai_messages, openai_tools, pump_openai};
 use crate::local::local_models;
-use crate::{http, Backend, BackendHealth, ModelEntry, ModelState, DEFAULT_CONTEXT};
+use crate::{http, Backend, BackendHealth, EmbedError, EmbedMetrics, EmbedRequest, Embeddings, LoadReport, ModelEntry, ModelState, DEFAULT_CONTEXT};
 use async_trait::async_trait;
-use llmc_core::{paths, ChatRequest, Event, Fact, GpuMode, Phase, Role};
+use llmc_core::{paths, ChatRequest, Event, Fact, GpuMode, LoadOptions, Phase, Sampling};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -23,10 +29,16 @@ use tokio::sync::{mpsc, Mutex};
 
 const LOAD_TIMEOUT: Duration = Duration::from_secs(600);
 
+const NO_KEEP_ALIVE: &str = "llamacpp hält genau einen llama-server ohne Haltedauer; keep_alive weglassen \
+                             oder die eigene Engine (llmcraft/…) nutzen";
+const NO_PIN: &str = "llamacpp hält genau einen llama-server; Anheften gibt es nur in der eigenen Engine (llmcraft/…)";
+
 struct Running {
     path: PathBuf,
     ctx: u32,
     gpu: GpuMode,
+    /// Im Embedding-Modus gestartet (`--embeddings`).
+    embedding: bool,
     port: u16,
     child: Child,
 }
@@ -48,11 +60,20 @@ impl LlamaCpp {
         self.binary.as_deref()
     }
 
-    async fn ensure_server(&self, path: &Path, ctx: u32, gpu: GpuMode, tx: &mpsc::Sender<Event>) -> Result<u16, String> {
+    /// Startet (oder behält) einen Server für diese Datei. `embedding` startet
+    /// ihn mit `--embeddings`; Pooling kommt dann aus dem GGUF-Kopf.
+    async fn ensure_server(
+        &self,
+        path: &Path,
+        ctx: u32,
+        gpu: GpuMode,
+        embedding: bool,
+        tx: &mpsc::Sender<Event>,
+    ) -> Result<u16, String> {
         let mut guard = self.running.lock().await;
         if let Some(r) = guard.as_mut() {
             let alive = matches!(r.child.try_wait(), Ok(None));
-            if alive && r.path == path && r.ctx == ctx && r.gpu == gpu {
+            if alive && r.path == path && r.ctx == ctx && r.gpu == gpu && r.embedding == embedding {
                 return Ok(r.port);
             }
             let _ = r.child.kill().await;
@@ -72,6 +93,11 @@ impl LlamaCpp {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        if embedding {
+            // Ein Text muss in einem Schritt durchs Modell (bei Encodern Pflicht):
+            // Stapelgrößen auf die Kontextlänge.
+            cmd.args(["--embeddings", "-b", &ctx.to_string(), "-ub", &ctx.to_string()]);
+        }
         match gpu {
             GpuMode::Auto => {}
             GpuMode::Max => {
@@ -119,7 +145,7 @@ impl LlamaCpp {
                 _ => tokio::time::sleep(Duration::from_millis(250)).await,
             }
         }
-        *guard = Some(Running { path: path.to_path_buf(), ctx, gpu, port, child });
+        *guard = Some(Running { path: path.to_path_buf(), ctx, gpu, embedding, port, child });
         Ok(port)
     }
 }
@@ -214,14 +240,82 @@ impl Backend for LlamaCpp {
                 if m.path.as_deref() == Some(r.path.as_path()) {
                     m.state = ModelState::Loaded;
                     m.context_length = Fact::known(r.ctx as u64);
+                    m.keep_alive_remaining_s = Fact::unsupported("llama-server läuft, bis ein anderes Modell kommt oder LLM Craft endet");
                 }
             }
         }
         Ok(list)
     }
 
+    async fn load(&self, model: &str, opts: &LoadOptions, pin: bool) -> Result<LoadReport, String> {
+        opts.check()?;
+        if pin {
+            return Err(NO_PIN.into());
+        }
+        if opts.keep_alive.is_some() {
+            return Err(NO_KEEP_ALIVE.into());
+        }
+        let entry = self
+            .models()
+            .await?
+            .into_iter()
+            .find(|m| m.id.eq_ignore_ascii_case(model))
+            .ok_or_else(|| format!("keine lokale GGUF-Datei {model:?}"))?;
+        let path = entry.path.ok_or_else(|| format!("keine lokale GGUF-Datei {model:?}"))?;
+        // Embedding-Modelle gleich im Embedding-Modus vorwärmen.
+        let embedding = entry.embedding.get() == Some(&true);
+        let ctx = opts.context_length.unwrap_or(DEFAULT_CONTEXT);
+        let was = self
+            .running
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|r| r.path == path && r.ctx == ctx && r.gpu == opts.gpu && r.embedding == embedding);
+        let start = Instant::now();
+        let (tx, mut rx) = mpsc::channel(64);
+        self.ensure_server(&path, ctx, opts.gpu, embedding, &tx).await?;
+        drop(tx);
+        let mut notes = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            if let Event::Status { note: Some(n), .. } = ev {
+                notes.push(n);
+            }
+        }
+        Ok(LoadReport {
+            load_ms: if was { Fact::known_with_note(0.0, "war schon geladen") } else { Fact::known(crate::ms_since(start)) },
+            context_length: Fact::known(ctx as u64),
+            notes,
+        })
+    }
+
+    async fn unload(&self, model: &str) -> Result<bool, String> {
+        let mut guard = self.running.lock().await;
+        let is_this = match guard.as_ref() {
+            Some(r) => r.path.file_stem().is_some_and(|s| {
+                let s = s.to_string_lossy();
+                s.eq_ignore_ascii_case(model) || s.to_ascii_lowercase().starts_with(&format!("{}-00001-of-", model.to_ascii_lowercase()))
+            }),
+            None => false,
+        };
+        if !is_this {
+            return Ok(false);
+        }
+        if let Some(mut r) = guard.take() {
+            let _ = r.child.kill().await;
+        }
+        Ok(true)
+    }
+
+    async fn set_pinned(&self, _model: &str, _pinned: bool) -> Result<(), String> {
+        Err(NO_PIN.into())
+    }
+
     async fn chat(&self, req: ChatRequest, tx: mpsc::Sender<Event>) {
         let start = Instant::now();
+        if req.load.keep_alive.is_some() {
+            let _ = tx.send(Event::Error { message: NO_KEEP_ALIVE.into() }).await;
+            return;
+        }
         let entry = match self.models().await {
             Ok(list) => list.into_iter().find(|m| m.id.eq_ignore_ascii_case(&req.model)),
             Err(e) => {
@@ -234,7 +328,7 @@ impl Backend for LlamaCpp {
             return;
         };
         let ctx = req.load.context_length.unwrap_or(DEFAULT_CONTEXT);
-        let port = match self.ensure_server(&path, ctx, req.load.gpu, &tx).await {
+        let port = match self.ensure_server(&path, ctx, req.load.gpu, false, &tx).await {
             Ok(p) => p,
             Err(e) => {
                 let _ = tx.send(Event::Error { message: e }).await;
@@ -243,35 +337,12 @@ impl Backend for LlamaCpp {
         };
         let load_ms = crate::ms_since(start);
 
-        let messages: Vec<Value> = req
-            .messages
-            .iter()
-            .map(|m| {
-                let role = match m.role {
-                    Role::System => "system",
-                    Role::User => "user",
-                    Role::Assistant => "assistant",
-                };
-                json!({"role": role, "content": m.content})
-            })
-            .collect();
-        let mut body = json!({"messages": messages, "stream": true});
-        let s = &req.sampling;
-        if let Some(t) = s.temperature {
-            body["temperature"] = json!(t);
+        let mut body = json!({"messages": openai_messages(&req.messages), "stream": true});
+        // llama-server läuft mit `--jinja` und setzt Tools über die Vorlage der Datei ein.
+        if !req.tools.is_empty() {
+            body["tools"] = openai_tools(&req.tools);
         }
-        if let Some(p) = s.top_p {
-            body["top_p"] = json!(p);
-        }
-        if let Some(n) = s.max_tokens {
-            body["max_tokens"] = json!(n);
-        }
-        if let Some(seed) = s.seed {
-            body["seed"] = json!(seed);
-        }
-        if !s.stop.is_empty() {
-            body["stop"] = json!(s.stop);
-        }
+        body.as_object_mut().expect("Objekt").extend(sampling_fields(&req.sampling));
         if let Some(t) = req.think {
             body["chat_template_kwargs"] = json!({"enable_thinking": t});
         }
@@ -321,9 +392,110 @@ impl Backend for LlamaCpp {
         }
     }
 
+    async fn embed(&self, req: EmbedRequest) -> Result<Embeddings, EmbedError> {
+        if req.load.keep_alive.is_some() {
+            return Err(EmbedError::Unsupported(NO_KEEP_ALIVE.into()));
+        }
+        let start = Instant::now();
+        let entry = self
+            .models()
+            .await?
+            .into_iter()
+            .find(|m| m.id.eq_ignore_ascii_case(&req.model))
+            .ok_or_else(|| format!("keine lokale GGUF-Datei {:?}", req.model))?;
+        let path = entry.path.ok_or_else(|| format!("keine lokale GGUF-Datei {:?}", req.model))?;
+        // Nur Embedding-Modelle: Bei einem Chat-Modell hat die Datei kein
+        // Pooling, und llama-server lieferte Vektoren je Token statt je Text.
+        if entry.embedding.get() != Some(&true) {
+            return Err(EmbedError::Unsupported(format!(
+                "{} ist laut GGUF-Kopf kein Embedding-Modell (kein pooling_type, keine Encoder-Architektur)",
+                req.model
+            )));
+        }
+        let ctx = req.load.context_length.unwrap_or(DEFAULT_CONTEXT);
+        // Statusmeldungen gibt es bei Embeddings nicht; der Kanal nimmt sie nur auf.
+        let (tx, _rx) = mpsc::channel(16);
+        let reused = self
+            .running
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|r| r.path == path && r.ctx == ctx && r.gpu == req.load.gpu && r.embedding);
+        let port = self.ensure_server(&path, ctx, req.load.gpu, true, &tx).await?;
+        let load_ms = crate::ms_since(start);
+        let compute = Instant::now();
+        let resp = self
+            .http
+            .post(format!("http://127.0.0.1:{port}/v1/embeddings"))
+            .json(&json!({"input": req.input, "encoding_format": "float"}))
+            .send()
+            .await
+            .map_err(|e| format!("llama-server nicht erreichbar: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(crate::http_embed_error(status, format!("llama-server: HTTP {status}: {text}")));
+        }
+        let v: Value = resp.json().await.map_err(|e| format!("llama-server: Antwort nicht lesbar: {e}"))?;
+        let (vectors, tokens) = crate::parse_openai_embeddings(&v, "llama-server")?;
+        let compute_ms = crate::ms_since(compute);
+        let mut m = EmbedMetrics::unknown("llama-server meldet das nicht");
+        m.total_ms = Fact::known(crate::ms_since(start));
+        m.load_ms = if reused { Fact::known_with_note(0.0, "war schon geladen") } else { Fact::known(load_ms) };
+        m.prompt_tokens = Fact::from_option(tokens, "llama-server nennt die Tokenzahl nicht");
+        m.tokens_per_second = match tokens {
+            Some(n) if compute_ms > 0.0 => Fact::known_with_note(n as f64 / (compute_ms / 1000.0), "gemessen am Client"),
+            _ => Fact::unknown("nicht messbar"),
+        };
+        m.pooling = Fact::unsupported("llama-server nimmt das Pooling aus dem GGUF-Kopf und nennt es nicht");
+        let dimensions = vectors.first().map(Vec::len).unwrap_or(0);
+        Ok(Embeddings { vectors, dimensions, metrics: m, notes: Vec::new() })
+    }
+
     async fn shutdown(&self) {
         if let Some(mut r) = self.running.lock().await.take() {
             let _ = r.child.kill().await;
         }
+    }
+}
+
+/// Sampling-Felder für `/v1/chat/completions` von llama-server. Er kennt alle
+/// Parameter, auch `top_k`, `min_p`, `repeat_penalty` und `repeat_last_n`.
+fn sampling_fields(s: &Sampling) -> serde_json::Map<String, Value> {
+    let mut m = serde_json::Map::new();
+    let mut put = |k: &str, v: Option<Value>| {
+        if let Some(v) = v {
+            m.insert(k.into(), v);
+        }
+    };
+    put("temperature", s.temperature.map(|x| json!(x)));
+    put("top_p", s.top_p.map(|x| json!(x)));
+    put("top_k", s.top_k.map(|x| json!(x)));
+    put("min_p", s.min_p.map(|x| json!(x)));
+    put("repeat_penalty", s.repeat_penalty.map(|x| json!(x)));
+    put("repeat_last_n", s.repeat_last_n.map(|x| json!(x)));
+    put("max_tokens", s.max_tokens.map(|x| json!(x)));
+    put("seed", s.seed.map(|x| json!(x)));
+    put("stop", (!s.stop.is_empty()).then(|| json!(s.stop)));
+    m
+}
+
+#[cfg(test)]
+mod sampling_tests {
+    use super::sampling_fields;
+    use llmc_core::Sampling;
+    use serde_json::json;
+
+    #[test]
+    fn field_names() {
+        let s = Sampling { top_k: Some(20), min_p: Some(0.1), repeat_penalty: Some(1.1), repeat_last_n: Some(32), max_tokens: Some(5), ..Default::default() };
+        let m = sampling_fields(&s);
+        assert_eq!(m["top_k"], json!(20));
+        assert_eq!(m["min_p"], json!(0.1f32));
+        assert_eq!(m["repeat_penalty"], json!(1.1f32));
+        assert_eq!(m["repeat_last_n"], json!(32));
+        assert_eq!(m["max_tokens"], json!(5));
+        assert!(!m.contains_key("temperature"), "nicht gesetzt heißt: nicht senden");
+        assert!(sampling_fields(&Sampling::default()).is_empty());
     }
 }

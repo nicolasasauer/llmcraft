@@ -2,8 +2,8 @@
 //! OpenAI-kompatible Server (LM Studio, llama-server).
 
 use futures_util::StreamExt;
-use llmc_core::{Event, Fact, Metrics, Phase};
-use serde_json::Value;
+use llmc_core::{ChatMessage, Event, Fact, Metrics, Phase, Role, ToolCall, ToolDef};
+use serde_json::{json, Value};
 use std::pin::Pin;
 use std::time::Instant;
 use tokio::sync::mpsc;
@@ -49,6 +49,89 @@ impl Lines {
     }
 }
 
+pub(crate) fn role_name(r: Role) -> &'static str {
+    match r {
+        Role::System => "system",
+        Role::User => "user",
+        Role::Assistant => "assistant",
+        Role::Tool => "tool",
+    }
+}
+
+/// Verlauf im Format der OpenAI-API, mit Tool-Aufrufen und -Ergebnissen.
+pub(crate) fn openai_messages(messages: &[ChatMessage]) -> Vec<Value> {
+    messages
+        .iter()
+        .map(|m| {
+            let mut v = json!({"role": role_name(m.role), "content": m.content});
+            if !m.tool_calls.is_empty() {
+                v["tool_calls"] = m
+                    .tool_calls
+                    .iter()
+                    .map(|c| json!({"id": c.id, "type": "function", "function": {"name": c.name, "arguments": c.arguments}}))
+                    .collect();
+            }
+            if let Some(id) = &m.tool_call_id {
+                v["tool_call_id"] = json!(id);
+            }
+            v
+        })
+        .collect()
+}
+
+pub(crate) fn openai_tools(tools: &[ToolDef]) -> Value {
+    tools.iter().map(ToolDef::to_openai).collect()
+}
+
+/// Sammelt `delta.tool_calls`, die in Stücken kommen (Name und Argumente
+/// verteilt über viele Zeilen, zugeordnet über `index`).
+#[derive(Default)]
+pub(crate) struct ToolCallAcc {
+    calls: Vec<ToolCall>,
+}
+
+impl ToolCallAcc {
+    pub fn push(&mut self, deltas: &Value) {
+        let Some(list) = deltas.as_array() else { return };
+        for (pos, d) in list.iter().enumerate() {
+            let i = d["index"].as_u64().map(|i| i as usize).unwrap_or(pos);
+            while self.calls.len() <= i {
+                self.calls.push(ToolCall { id: String::new(), name: String::new(), arguments: String::new() });
+            }
+            let c = &mut self.calls[i];
+            if let Some(id) = d["id"].as_str().filter(|s| !s.is_empty()) {
+                c.id = id.to_string();
+            }
+            if let Some(n) = d["function"]["name"].as_str() {
+                c.name.push_str(n);
+            }
+            match &d["function"]["arguments"] {
+                Value::String(a) => c.arguments.push_str(a),
+                // Manche Server schicken ein Objekt statt Text.
+                a @ Value::Object(_) => c.arguments = a.to_string(),
+                _ => {}
+            }
+        }
+    }
+
+    pub fn finish(self) -> Vec<ToolCall> {
+        self.calls
+            .into_iter()
+            .enumerate()
+            .filter(|(_, c)| !c.name.is_empty())
+            .map(|(i, mut c)| {
+                if c.id.is_empty() {
+                    c.id = format!("call_{i}");
+                }
+                if c.arguments.trim().is_empty() {
+                    c.arguments = "{}".into();
+                }
+                c
+            })
+            .collect()
+    }
+}
+
 /// Was ein OpenAI-kompatibler Strom am Ende über sich verrät.
 #[derive(Default)]
 pub(crate) struct StreamTail {
@@ -68,6 +151,7 @@ pub(crate) async fn pump_openai(
 ) -> Result<StreamTail, String> {
     let mut lines = Lines::new(resp);
     let mut tail = StreamTail::default();
+    let mut calls = ToolCallAcc::default();
     while let Some(line) = lines.next().await? {
         let Some(data) = line.strip_prefix("data:") else { continue };
         let data = data.trim();
@@ -92,6 +176,13 @@ pub(crate) async fn pump_openai(
             tail.finish_reason = Some(fr.to_string());
         }
         let delta = choice.get("delta").cloned().unwrap_or(Value::Null);
+        if let Some(tc) = delta.get("tool_calls").filter(|t| !t.is_null()) {
+            if first_token.is_none() {
+                *first_token = Some(Instant::now());
+                let _ = tx.send(Event::status(Phase::Generating)).await;
+            }
+            calls.push(tc);
+        }
         let reasoning = delta.get("reasoning_content").or_else(|| delta.get("reasoning")).and_then(Value::as_str);
         let content = delta.get("content").and_then(Value::as_str);
         for (text, is_reasoning) in [(reasoning, true), (content, false)] {
@@ -110,7 +201,40 @@ pub(crate) async fn pump_openai(
             }
         }
     }
+    // Aufrufe erst am Ende melden: Vorher sind die Argumente unvollständig.
+    for call in calls.finish() {
+        if tx.send(Event::ToolCall { call }).await.is_err() {
+            return Err("Empfänger beendet".into());
+        }
+    }
     Ok(tail)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collects_streamed_tool_calls() {
+        let mut acc = ToolCallAcc::default();
+        acc.push(&json!([{"index": 0, "id": "a", "type": "function", "function": {"name": "wetter", "arguments": ""}}]));
+        acc.push(&json!([{"index": 0, "function": {"arguments": "{\"ort\":"}}]));
+        acc.push(&json!([{"index": 0, "function": {"arguments": "\"Bonn\"}"}}]));
+        acc.push(&json!([{"index": 1, "function": {"name": "zeit"}}]));
+        let calls = acc.finish();
+        assert_eq!(calls.len(), 2);
+        assert_eq!((calls[0].id.as_str(), calls[0].name.as_str(), calls[0].arguments.as_str()), ("a", "wetter", r#"{"ort":"Bonn"}"#));
+        assert_eq!((calls[1].id.as_str(), calls[1].arguments.as_str()), ("call_1", "{}"));
+    }
+
+    #[test]
+    fn openai_history_with_tools() {
+        let call = ToolCall { id: "a".into(), name: "wetter".into(), arguments: "{}".into() };
+        let msgs = openai_messages(&[ChatMessage::assistant_calls("", vec![call]), ChatMessage::tool_result("a", "12 Grad")]);
+        assert_eq!(msgs[0]["tool_calls"][0]["function"]["name"], "wetter");
+        assert_eq!(msgs[0]["tool_calls"][0]["function"]["arguments"], "{}");
+        assert_eq!(msgs[1], json!({"role": "tool", "content": "12 Grad", "tool_call_id": "a"}));
+    }
 }
 
 /// Metriken aus dem, was der Client selbst gemessen hat, plus `usage`.

@@ -36,8 +36,18 @@ fn cmd_err(e: WebError) -> CmdError {
     CmdError::new(kind, e.to_string())
 }
 
-pub async fn web_search(_ctx: &Ctx, args: WebSearchArgs) -> Result<Vec<SearchHit>, CmdError> {
-    web_search_with(&Config::from_env(), args).await
+/// Bricht ab, sobald `ctx.cancel` ausgelöst wird, auch beim direkten Aufruf
+/// der typisierten Funktion ohne [`crate::Registry::run`].
+async fn cancellable<T>(ctx: &Ctx, f: impl std::future::Future<Output = Result<T, CmdError>>) -> Result<T, CmdError> {
+    tokio::select! {
+        biased;
+        _ = ctx.cancel.cancelled() => Err(CmdError::cancelled()),
+        r = f => r,
+    }
+}
+
+pub async fn web_search(ctx: &Ctx, args: WebSearchArgs) -> Result<Vec<SearchHit>, CmdError> {
+    cancellable(ctx, web_search_with(&Config::from_env(), args)).await
 }
 
 /// Wie [`web_search`], mit vorgegebener Einstellung statt der Umgebung.
@@ -51,8 +61,8 @@ pub async fn web_search_with(config: &Config, args: WebSearchArgs) -> Result<Vec
     llmc_web::search(config, &args.query, args.limit as usize).await.map_err(cmd_err)
 }
 
-pub async fn web_fetch(_ctx: &Ctx, args: WebFetchArgs) -> Result<Page, CmdError> {
-    web_fetch_with(&Config::from_env(), args).await
+pub async fn web_fetch(ctx: &Ctx, args: WebFetchArgs) -> Result<Page, CmdError> {
+    cancellable(ctx, web_fetch_with(&Config::from_env(), args)).await
 }
 
 /// Wie [`web_fetch`], mit vorgegebener Einstellung statt der Umgebung.
@@ -117,6 +127,16 @@ mod tests {
         let cfg = Config { searxng: Some("http://localhost:8888".into()), fetch_enabled: false };
         let e = web_search_with(&cfg, WebSearchArgs { query: "x".into(), limit: 0 }).await.unwrap_err();
         assert_eq!(e.kind, ErrorKind::InvalidArgs);
+    }
+
+    #[tokio::test]
+    async fn cancelled_context_stops_web_commands() {
+        let ctx = Ctx::with_defaults();
+        ctx.cancel.cancel();
+        let e = web_fetch(&ctx, WebFetchArgs { url: "https://example.org/".into() }).await.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Cancelled);
+        let e = web_search(&ctx, WebSearchArgs { query: "rust".into(), limit: 5 }).await.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Cancelled);
     }
 
     #[test]

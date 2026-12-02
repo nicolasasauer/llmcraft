@@ -194,7 +194,7 @@ impl Engine {
     }
 
     /// Startet eine Antwort. Bei 10 s Stille kommt ein `Heartbeat`.
-    pub fn chat<'a>(&'a self, model: &ModelEntry, req: ChatRequest) -> impl futures_util::Stream<Item = Event> + 'a {
+    pub fn chat<'a>(&'a self, model: &ModelEntry, req: ChatRequest) -> impl futures_util::Stream<Item = Event> + 'a + use<'a> {
         let backend = self.backend(model.backend);
         let (tx, mut rx) = mpsc::channel::<Event>(256);
         let (out_tx, out_rx) = mpsc::channel::<Event>(256);
@@ -252,7 +252,7 @@ pub(crate) fn http() -> reqwest::Client {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(3))
         .build()
-        .expect("HTTP-Client")
+        .unwrap_or_default()
 }
 
 /// Antwort eines Adapters, dessen Server gar nicht läuft. Für optionale

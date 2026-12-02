@@ -405,7 +405,7 @@ impl Model {
         if tokens.is_empty() {
             return Err("keine Tokens zu rechnen".into());
         }
-        crate::pool().install(|| {
+        crate::in_pool(|| {
             let mut out = Vec::new();
             let chunks: Vec<&[u32]> = tokens.chunks(BATCH).collect();
             for (ci, chunk) in chunks.iter().enumerate() {
@@ -426,7 +426,7 @@ impl Model {
     /// Rechnet `tokens` in den Cache, ohne Logits zu bilden (Prompt-Stücke vor dem letzten).
     pub fn feed(&self, tokens: &[u32], cache: &mut KvCache) -> Result<(), String> {
         self.check_input(tokens, cache)?;
-        crate::pool().install(|| {
+        crate::in_pool(|| {
             for chunk in tokens.chunks(BATCH) {
                 self.forward_batch(chunk, cache, None)?;
             }
@@ -480,10 +480,13 @@ impl Model {
                     k[t * kd..(t + 1) * kd].copy_from_slice(&r[qd..qd + kd]);
                     v[t * vd..(t + 1) * vd].copy_from_slice(&r[qd + kd..]);
                 }
+            } else if let (Some(wq), Some(wk), Some(wv)) = (&layer.wq, &layer.wk, &layer.wv) {
+                matmul(&self.mat(wq), &acts, &mut q);
+                matmul(&self.mat(wk), &acts, &mut k);
+                matmul(&self.mat(wv), &acts, &mut v);
             } else {
-                matmul(&self.mat(layer.wq.as_ref().unwrap()), &acts, &mut q);
-                matmul(&self.mat(layer.wk.as_ref().unwrap()), &acts, &mut k);
-                matmul(&self.mat(layer.wv.as_ref().unwrap()), &acts, &mut v);
+                // Das Laden lässt nur Schichten mit attn_qkv oder allen dreien zu.
+                return Err("einer Schicht fehlen die Gewichte für Query, Key oder Value".into());
             }
             for (buf, bias, w) in [(&mut q, &layer.bq, qd), (&mut k, &layer.bk, kd), (&mut v, &layer.bv, vd)] {
                 if let Some(b) = bias {

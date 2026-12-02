@@ -1,4 +1,8 @@
 //! Zeigt, welche Familie für Jinja-Vorlagen erkannt wird.
+
+// Prüfwerkzeug, kein Produktcode: ein Abbruch mit Meldung ist hier das gewünschte Verhalten.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 fn main() {
     for p in std::env::args().skip(1) {
         let t = std::fs::read_to_string(&p).unwrap();

@@ -4,6 +4,9 @@
 //! Leistungsindikatoren (PDH) liefern die aktuelle Belegung je LUID, dieselben
 //! Zahlen, die der Task-Manager zeigt. Erst die LUID macht die Zuordnung sicher.
 
+// Eines der Module, in denen `unsafe` erlaubt ist (siehe AGENTS.md).
+#![allow(unsafe_code)]
+
 use crate::{vendor_name, Gpu, GpuReport, Memory};
 use llmc_core::Fact;
 use std::collections::HashMap;
@@ -23,14 +26,17 @@ struct Adapter {
 }
 
 fn adapters() -> Result<Vec<Adapter>, String> {
+    // SAFETY: CreateDXGIFactory1 hat keine Vorbedingungen; das Ergebnis ist ein gezähltes COM-Objekt.
     let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.map_err(|e| format!("DXGI: {e}"))?;
     let mut out = Vec::new();
     for i in 0.. {
+        // SAFETY: `factory` ist ein gültiges COM-Objekt; ein Index hinter dem letzten Adapter liefert einen Fehler.
         let adapter = match unsafe { factory.EnumAdapters1(i) } {
             Ok(a) => a,
             Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
             Err(e) => return Err(format!("DXGI EnumAdapters1: {e}")),
         };
+        // SAFETY: `adapter` ist gültig; GetDesc1 füllt eine eigene Struktur.
         let desc = unsafe { adapter.GetDesc1() }.map_err(|e| format!("DXGI GetDesc1: {e}"))?;
         if desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
             continue;
@@ -50,6 +56,9 @@ fn adapters() -> Result<Vec<Adapter>, String> {
 
 /// Liest einen PDH-Zähler mit `*`-Instanz: Instanzname (klein) → Wert.
 fn pdh_instances(path: PCWSTR) -> Result<HashMap<String, i64>, String> {
+    // SAFETY: Alle PDH-Aufrufe bekommen Zeiger auf lokale Werte, die den Aufruf überleben. Der Puffer
+    // hat die Größe, die PDH selbst verlangt hat, und wird nur für die gemeldete Zahl von Einträgen
+    // gelesen. Die Abfrage wird auf jedem Weg wieder geschlossen.
     unsafe {
         let mut query = PDH_HQUERY::default();
         let rc = PdhOpenQueryW(PCWSTR::null(), 0, &mut query);
@@ -139,6 +148,7 @@ pub fn gpus() -> GpuReport {
 
 pub fn memory() -> Memory {
     let mut st = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    // SAFETY: `st` ist eine gültige Struktur mit gesetzter Länge.
     match unsafe { GlobalMemoryStatusEx(&mut st) } {
         Ok(()) => Memory { total_bytes: Fact::known(st.ullTotalPhys), available_bytes: Fact::known(st.ullAvailPhys) },
         Err(e) => {

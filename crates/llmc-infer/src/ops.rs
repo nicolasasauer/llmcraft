@@ -1,6 +1,9 @@
 //! Rechenoperationen: Matrixprodukt (parallel, mit AVX2 wo vorhanden),
 //! Normierung, Rotation (RoPE), Aktivierungen.
 
+// Eines der Module, in denen `unsafe` erlaubt ist (siehe AGENTS.md).
+#![allow(unsafe_code)]
+
 use crate::quant::{decode_row, dequantize_row, dot_f32, dot_scaled, kernel, Acts, GgmlType, Kernel};
 use rayon::prelude::*;
 use std::cell::RefCell;
@@ -27,7 +30,10 @@ impl QMatrix<'_> {
 
 #[derive(Clone, Copy)]
 struct SendPtr(*mut f32);
+// SAFETY: Der Zeiger zeigt in den Ausgabepuffer von `matmul`, der länger lebt als
+// alle Rechen-Threads; jeder Thread schreibt nur die Zeilen seines eigenen Stücks.
 unsafe impl Send for SendPtr {}
+// SAFETY: wie oben; kein Thread liest, was ein anderer schreibt.
 unsafe impl Sync for SendPtr {}
 
 /// Arbeitsspeicher eines Rechen-Threads für eine dekodierte Zeile.
@@ -53,7 +59,7 @@ pub fn matmul(w: &QMatrix, x: &Acts, out: &mut [f32]) {
     let ptr = SendPtr(out.as_mut_ptr());
     let n_chunks = w.rows.div_ceil(chunk);
     // Immer im Pool der Engine (kostet nichts, wenn der Aufrufer schon darin läuft).
-    crate::pool().install(|| {
+    crate::in_pool(|| {
         (0..n_chunks).into_par_iter().for_each(|c| {
             let r0 = c * chunk;
             let r1 = (r0 + chunk).min(w.rows);
@@ -131,6 +137,7 @@ fn rows_body(w: &QMatrix, x: &Acts, r0: usize, r1: usize, out: SendPtr, s: &mut 
                 if has_min {
                     v -= dot_f32(&s.mn, &x.ds16[o / 16..(o + cols) / 16]);
                 }
+                // SAFETY: Jede Zeile `r` gehört genau einem Stück.
                 unsafe { *out.0.add(t * w.rows + r) = v };
             }
         }

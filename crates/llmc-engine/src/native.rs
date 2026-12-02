@@ -187,7 +187,10 @@ fn run(
         *guard = Some(Loaded { path: path.clone(), requested_ctx: ctx, session });
     }
     let load_ms = load_start.elapsed().as_secs_f64() * 1000.0;
-    let session = &mut guard.as_mut().expect("eben geladen").session;
+    let Some(loaded) = guard.as_mut() else {
+        return Err("das Modell ist nicht geladen".into());
+    };
+    let session = &mut loaded.session;
 
     send(Event::status(Phase::Accepted));
     send(Event::status_note(Phase::ProcessingPrompt, format!("Vorlage: {}", session.template.name())));

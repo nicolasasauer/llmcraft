@@ -4,6 +4,10 @@
 //! cargo run -p llmc-infer --release --example matmul_bench
 //! LLMCRAFT_THREADS=1 … für einen Kern, LLMCRAFT_NO_SIMD=1 … ohne SIMD-Kern
 
+// Prüfwerkzeug, kein Produktcode: ein Abbruch mit Meldung ist hier das gewünschte Verhalten.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+
 use llmc_infer::ops::{matmul, QMatrix};
 use llmc_infer::quant::{Acts, GgmlType};
 use std::time::Instant;

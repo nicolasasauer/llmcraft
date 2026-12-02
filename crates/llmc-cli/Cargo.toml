@@ -3,6 +3,7 @@ name = "llmc-cli"
 description = "llmcraft-cli: lokale Sprachmodelle finden, prüfen, laden und ausführen"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 
@@ -27,3 +28,6 @@ indicatif.workspace = true
 
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 dirs.workspace = true
+
+[lints]
+workspace = true

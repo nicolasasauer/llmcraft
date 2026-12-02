@@ -3,6 +3,7 @@ name = "llmc-core"
 description = "Gemeinsames Datenmodell von LLM Craft: Fact, Ereignisse, Anfragen, Pfade"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 
@@ -12,3 +13,6 @@ dirs.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
+
+[lints]
+workspace = true

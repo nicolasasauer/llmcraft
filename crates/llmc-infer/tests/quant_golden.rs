@@ -2,6 +2,10 @@
 //! quantisiert hat, mit den exakt entpackten Werten aus gguf-py
 //! (`tests/data/quant-golden.gguf`, erzeugt mit `tests/tools/make_reference.py`).
 
+// Prüfwerkzeug, kein Produktcode: ein Abbruch mit Meldung ist hier das gewünschte Verhalten.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+
 mod common;
 
 use llmc_infer::gguf::GgufFile;

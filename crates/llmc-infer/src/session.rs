@@ -313,7 +313,7 @@ impl TextStream {
                 return self.drain(false);
             }
         };
-        let s = std::str::from_utf8(&self.bytes[..valid]).unwrap().to_string();
+        let s = String::from_utf8_lossy(&self.bytes[..valid]).into_owned();
         self.bytes.drain(..valid);
         self.pending.push_str(&s);
         self.drain(false)

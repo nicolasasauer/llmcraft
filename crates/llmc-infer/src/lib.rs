@@ -30,21 +30,28 @@ pub use quant::{kernel, Kernel};
 /// Leistungskerne: Hyperthreads und Effizienzkerne bremsen diese Art Rechnung
 /// eher, als dass sie helfen. `LLMCRAFT_THREADS` setzt die Zahl von Hand.
 pub fn threads() -> usize {
-    pool().current_num_threads()
+    pool().map_or_else(rayon::current_num_threads, rayon::ThreadPool::current_num_threads)
 }
 
 /// Der eigene Thread-Pool der Engine (getrennt vom globalen, damit die
 /// Einstellung nicht mit anderem Code im selben Prozess kollidiert).
-pub(crate) fn pool() -> &'static rayon::ThreadPool {
+/// `None`, wenn das System keinen eigenen Pool hergibt; dann rechnet
+/// [`in_pool`] im globalen Pool von rayon weiter.
+pub(crate) fn pool() -> Option<&'static rayon::ThreadPool> {
     use std::sync::OnceLock;
-    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
     POOL.get_or_init(|| {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(default_threads())
-            .thread_name(|i| format!("llmc-infer-{i}"))
-            .build()
-            .expect("Thread-Pool der Engine")
+        rayon::ThreadPoolBuilder::new().num_threads(default_threads()).thread_name(|i| format!("llmc-infer-{i}")).build().ok()
     })
+    .as_ref()
+}
+
+/// Führt `f` im Pool der Engine aus.
+pub(crate) fn in_pool<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    match pool() {
+        Some(p) => p.install(f),
+        None => f(),
+    }
 }
 
 fn default_threads() -> usize {

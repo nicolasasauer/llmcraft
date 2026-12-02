@@ -106,7 +106,7 @@ impl Hub {
             .user_agent(concat!("llmcraft-cli/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(std::time::Duration::from_secs(15))
             .build()
-            .expect("HTTP-Client");
+            .unwrap_or_default();
         let token = std::env::var("HF_TOKEN").ok().filter(|t| !t.trim().is_empty());
         Self { http, token }
     }
@@ -314,7 +314,7 @@ pub fn pick_variant(variants: &[Variant], quant: Option<&str>, file: Option<&str
     let pick = limit
         .and_then(|l| models.iter().filter(|v| v.total_size() <= l).max_by_key(|v| v.total_size()))
         .or_else(|| models.iter().min_by_key(|v| v.total_size()));
-    Ok((*pick.expect("nicht leer")).clone())
+    pick.map(|v| (*v).clone()).ok_or_else(|| "das Repo enthält keine GGUF-Dateien".to_string())
 }
 
 /// Wohin eine Datei eines Repos geladen wird:
@@ -326,7 +326,9 @@ pub fn local_path(repo: &str, file_path: &str) -> std::result::Result<PathBuf, S
     if name.is_empty() || name.starts_with('.') || name.contains('\\') || name.contains(':') {
         return Err(format!("unsicherer Dateiname im Repo: {file_path:?}"));
     }
-    let (owner, repo_name) = repo.split_once('/').expect("geprüft");
+    let Some((owner, repo_name)) = repo.split_once('/') else {
+        return Err(format!("Repo ohne Besitzer: {repo:?}"));
+    };
     Ok(llmc_core::paths::models_dir().join("huggingface").join(owner).join(repo_name).join(name))
 }
 

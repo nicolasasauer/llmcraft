@@ -3,6 +3,7 @@ name = "llmc-engine"
 description = "Inferenz-Backends hinter einer gemeinsamen Schnittstelle (eigene Engine; optional llama.cpp, Ollama, LM Studio)"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 
@@ -16,3 +17,6 @@ reqwest.workspace = true
 tokio.workspace = true
 futures-util.workspace = true
 async-trait.workspace = true
+
+[lints]
+workspace = true

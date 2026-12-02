@@ -3,6 +3,7 @@ name = "llmc-infer"
 description = "Eigene Inferenz-Engine von LLM Craft: GGUF laden, tokenisieren, rechnen und samplen, in reinem Rust"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 
@@ -11,3 +12,6 @@ llmc-gguf.workspace = true
 memmap2 = "0.9"
 rayon = "1.10"
 num_cpus = "1.16"
+
+[lints]
+workspace = true

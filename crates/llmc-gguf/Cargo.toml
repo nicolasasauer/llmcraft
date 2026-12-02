@@ -3,6 +3,7 @@ name = "llmc-gguf"
 description = "GGUF-Kopf lesen: Metadaten, Tensoren, abgeleitete Modellgrößen"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 
@@ -10,3 +11,6 @@ repository.workspace = true
 llmc-core.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+
+[lints]
+workspace = true

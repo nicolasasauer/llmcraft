@@ -1,6 +1,9 @@
 //! Eine GGUF-Datei vollständig öffnen: Metadaten samt Vokabular und die
 //! Tensordaten als speicherabgebildete Bereiche (nichts wird kopiert).
 
+// Eines der Module, in denen `unsafe` erlaubt ist (siehe AGENTS.md).
+#![allow(unsafe_code)]
+
 use crate::quant::{type_name, GgmlType};
 use llmc_gguf::{GgufHeader, Value};
 use memmap2::Mmap;

@@ -3,6 +3,10 @@
 //!
 //! cargo run -p llmc-infer --release --example vocab_test -- ggml-vocab-qwen2.gguf
 
+// Prüfwerkzeug, kein Produktcode: ein Abbruch mit Meldung ist hier das gewünschte Verhalten.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+
 use llmc_infer::gguf::GgufFile;
 use llmc_infer::Tokenizer;
 use std::path::Path;

@@ -466,10 +466,10 @@ fn byte_unicode_map() -> ([char; 256], HashMap<char, u8>) {
     for b in 0..256u32 {
         let printable = (0x21..=0x7e).contains(&b) || (0xa1..=0xac).contains(&b) || (0xae..=0xff).contains(&b);
         let c = if printable {
-            char::from_u32(b).unwrap()
+            char::from_u32(b).unwrap_or(char::REPLACEMENT_CHARACTER)
         } else {
             n += 1;
-            char::from_u32(255 + n).unwrap()
+            char::from_u32(255 + n).unwrap_or(char::REPLACEMENT_CHARACTER)
         };
         b2c[b as usize] = c;
         c2b.insert(c, b as u8);

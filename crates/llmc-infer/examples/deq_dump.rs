@@ -1,4 +1,8 @@
 //! Entpackt einen Tensor und schreibt ihn als f32 (zum Vergleich mit gguf-py).
+
+// Prüfwerkzeug, kein Produktcode: ein Abbruch mit Meldung ist hier das gewünschte Verhalten.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use llmc_infer::gguf::GgufFile;
 fn main() {
     let a: Vec<String> = std::env::args().collect();

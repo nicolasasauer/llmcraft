@@ -114,17 +114,24 @@ impl<'a> Cursor<'a> {
         Ok(s)
     }
 
+    /// Genau `N` Bytes als Feld.
+    fn array<const N: usize>(&mut self) -> Result<[u8; N], GgufError> {
+        let mut out = [0u8; N];
+        out.copy_from_slice(self.take(N)?);
+        Ok(out)
+    }
+
     fn u8(&mut self) -> Result<u8, GgufError> {
-        Ok(self.take(1)?[0])
+        Ok(u8::from_le_bytes(self.array()?))
     }
     fn u16(&mut self) -> Result<u16, GgufError> {
-        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
+        Ok(u16::from_le_bytes(self.array()?))
     }
     fn u32(&mut self) -> Result<u32, GgufError> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+        Ok(u32::from_le_bytes(self.array()?))
     }
     fn u64(&mut self) -> Result<u64, GgufError> {
-        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+        Ok(u64::from_le_bytes(self.array()?))
     }
 
     fn len(&mut self, what: &str) -> Result<usize, GgufError> {
@@ -155,12 +162,12 @@ impl<'a> Cursor<'a> {
             3 => Value::Int(self.u16()? as i16 as i64),
             4 => Value::Uint(self.u32()? as u64),
             5 => Value::Int(self.u32()? as i32 as i64),
-            6 => Value::Float(f32::from_le_bytes(self.take(4)?.try_into().unwrap()) as f64),
+            6 => Value::Float(f32::from_le_bytes(self.array()?) as f64),
             7 => Value::Bool(self.u8()? != 0),
             8 => Value::Str(self.string()?),
             10 => Value::Uint(self.u64()?),
             11 => Value::Int(self.u64()? as i64),
-            12 => Value::Float(f64::from_le_bytes(self.take(8)?.try_into().unwrap())),
+            12 => Value::Float(f64::from_le_bytes(self.array()?)),
             other => return Err(GgufError::Corrupt(format!("unbekannter Werttyp {other}"))),
         })
     }

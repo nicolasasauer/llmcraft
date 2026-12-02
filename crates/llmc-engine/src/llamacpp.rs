@@ -94,7 +94,7 @@ impl LlamaCpp {
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stream).lines();
                 while let Ok(Some(l)) = lines.next_line().await {
-                    let mut q = log.lock().unwrap();
+                    let mut q = log.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     if q.len() == 40 {
                         q.pop_front();
                     }
@@ -107,7 +107,7 @@ impl LlamaCpp {
         let started = Instant::now();
         loop {
             if let Ok(Some(status)) = child.try_wait() {
-                let tail: Vec<String> = log.lock().unwrap().iter().rev().take(8).rev().cloned().collect();
+                let tail: Vec<String> = log.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().rev().take(8).rev().cloned().collect();
                 return Err(format!("llama-server ist beendet ({status}). Letzte Ausgabe:\n{}", tail.join("\n")));
             }
             if started.elapsed() > LOAD_TIMEOUT {

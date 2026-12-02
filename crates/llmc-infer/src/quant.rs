@@ -7,6 +7,9 @@
 //! Die Aktivierungen werden dafür in Blöcken zu 32 Werten auf int8 gebracht
 //! (wie `Q8_0` in llama.cpp).
 
+// Eines der Module, in denen `unsafe` erlaubt ist (siehe AGENTS.md).
+#![allow(unsafe_code)]
+
 use crate::f16::{bf16_to_f32, f16_to_f32};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -199,7 +202,10 @@ fn blocks<const BB: usize, const BL: usize>(
     for (((blk, q), sc), mn) in
         row.chunks_exact(BB).zip(q.chunks_exact_mut(BL)).zip(sc.chunks_exact_mut(g)).zip(mn.chunks_exact_mut(g))
     {
-        f(blk.try_into().unwrap(), q.try_into().unwrap(), sc, mn);
+        // chunks_exact liefert genau BB bzw. BL Werte; die Umwandlung gelingt immer.
+        if let (Ok(blk), Ok(q)) = (blk.try_into(), q.try_into()) {
+            f(blk, q, sc, mn);
+        }
     }
 }
 
@@ -595,70 +601,85 @@ fn dot_scaled_portable(q: &[i8], sc: &[f32], aq: &[i8], ad: &[f32]) -> f32 {
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 unsafe fn dot_scaled_neon(q: &[i8], sc: &[f32], aq: &[i8], ad: &[f32]) -> f32 {
-    use std::arch::aarch64::*;
-    let nb = q.len() / 32;
-    let qp = q.as_ptr();
-    let ap = aq.as_ptr();
-    let mut acc0 = vdupq_n_f32(0.0);
-    let mut acc1 = vdupq_n_f32(0.0);
-    for b in 0..nb {
-        let d = *ad.get_unchecked(b);
-        // Zwei Gruppen zu je 16 Werten; i8·i8 passt in i16, je zwei Produkte in i32.
-        let w0 = vld1q_s8(qp.add(b * 32));
-        let x0 = vld1q_s8(ap.add(b * 32));
-        let w1 = vld1q_s8(qp.add(b * 32 + 16));
-        let x1 = vld1q_s8(ap.add(b * 32 + 16));
-        let s0 = vaddq_s32(
-            vpaddlq_s16(vmull_s8(vget_low_s8(w0), vget_low_s8(x0))),
-            vpaddlq_s16(vmull_s8(vget_high_s8(w0), vget_high_s8(x0))),
-        );
-        let s1 = vaddq_s32(
-            vpaddlq_s16(vmull_s8(vget_low_s8(w1), vget_low_s8(x1))),
-            vpaddlq_s16(vmull_s8(vget_high_s8(w1), vget_high_s8(x1))),
-        );
-        acc0 = vfmaq_n_f32(acc0, vcvtq_f32_s32(s0), *sc.get_unchecked(2 * b) * d);
-        acc1 = vfmaq_n_f32(acc1, vcvtq_f32_s32(s1), *sc.get_unchecked(2 * b + 1) * d);
+    // SAFETY: Der Aufrufer hat NEON geprüft und stellt sicher, dass `q` und `aq`
+    // mindestens `nb * 32`, `sc` `nb * 2` und `ad` `nb` Werte haben; alle Zugriffe bleiben darin.
+    unsafe {
+        use std::arch::aarch64::{
+            vaddq_f32, vaddq_s32, vaddvq_f32, vcvtq_f32_s32, vdupq_n_f32, vfmaq_n_f32, vget_high_s8, vget_low_s8, vld1q_s8, vmull_s8,
+            vpaddlq_s16,
+        };
+        let nb = q.len() / 32;
+        let qp = q.as_ptr();
+        let ap = aq.as_ptr();
+        let mut acc0 = vdupq_n_f32(0.0);
+        let mut acc1 = vdupq_n_f32(0.0);
+        for b in 0..nb {
+            let d = *ad.get_unchecked(b);
+            // Zwei Gruppen zu je 16 Werten; i8·i8 passt in i16, je zwei Produkte in i32.
+            let w0 = vld1q_s8(qp.add(b * 32));
+            let x0 = vld1q_s8(ap.add(b * 32));
+            let w1 = vld1q_s8(qp.add(b * 32 + 16));
+            let x1 = vld1q_s8(ap.add(b * 32 + 16));
+            let s0 = vaddq_s32(
+                vpaddlq_s16(vmull_s8(vget_low_s8(w0), vget_low_s8(x0))),
+                vpaddlq_s16(vmull_s8(vget_high_s8(w0), vget_high_s8(x0))),
+            );
+            let s1 = vaddq_s32(
+                vpaddlq_s16(vmull_s8(vget_low_s8(w1), vget_low_s8(x1))),
+                vpaddlq_s16(vmull_s8(vget_high_s8(w1), vget_high_s8(x1))),
+            );
+            acc0 = vfmaq_n_f32(acc0, vcvtq_f32_s32(s0), *sc.get_unchecked(2 * b) * d);
+            acc1 = vfmaq_n_f32(acc1, vcvtq_f32_s32(s1), *sc.get_unchecked(2 * b + 1) * d);
+        }
+        vaddvq_f32(vaddq_f32(acc0, acc1))
     }
-    vaddvq_f32(vaddq_f32(acc0, acc1))
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn dot_scaled_avx2(q: &[i8], sc: &[f32], aq: &[i8], ad: &[f32]) -> f32 {
-    use std::arch::x86_64::*;
-    let nb = q.len() / 32;
-    let ones = _mm256_set1_epi16(1);
-    let mut acc0 = _mm256_setzero_ps();
-    let mut acc1 = _mm256_setzero_ps();
-    let qp = q.as_ptr();
-    let ap = aq.as_ptr();
-    let mut b = 0;
-    while b < nb {
-        let w = _mm256_loadu_si256(qp.add(b * 32) as *const __m256i);
-        let x = _mm256_loadu_si256(ap.add(b * 32) as *const __m256i);
-        // i8·i8 über maddubs: |w| (vorzeichenlos) mal x mit dem Vorzeichen von w.
-        let p16 = _mm256_maddubs_epi16(_mm256_sign_epi8(w, w), _mm256_sign_epi8(x, w));
-        let p32 = _mm256_madd_epi16(p16, ones);
-        // Untere Hälfte: Gruppe 2b, obere: Gruppe 2b+1.
-        let d = *ad.get_unchecked(b);
-        let s = _mm256_setr_m128(
-            _mm_set1_ps(*sc.get_unchecked(2 * b) * d),
-            _mm_set1_ps(*sc.get_unchecked(2 * b + 1) * d),
-        );
-        if b & 1 == 0 {
-            acc0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p32), s, acc0);
-        } else {
-            acc1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p32), s, acc1);
+    // SAFETY: Der Aufrufer hat AVX2 und FMA geprüft und stellt sicher, dass `q` und `aq`
+    // mindestens `nb * 32`, `sc` `nb * 2` und `ad` `nb` Werte haben; alle Zugriffe bleiben darin.
+    unsafe {
+        use std::arch::x86_64::{
+            __m256i, _mm_add_ps, _mm_add_ss, _mm_cvtss_f32, _mm_movehl_ps, _mm_set1_ps, _mm_shuffle_ps, _mm256_add_ps,
+            _mm256_castps256_ps128, _mm256_cvtepi32_ps, _mm256_extractf128_ps, _mm256_fmadd_ps, _mm256_loadu_si256,
+            _mm256_madd_epi16, _mm256_maddubs_epi16, _mm256_set1_epi16, _mm256_setr_m128, _mm256_setzero_ps, _mm256_sign_epi8,
+        };
+        let nb = q.len() / 32;
+        let ones = _mm256_set1_epi16(1);
+        let mut acc0 = _mm256_setzero_ps();
+        let mut acc1 = _mm256_setzero_ps();
+        let qp = q.as_ptr();
+        let ap = aq.as_ptr();
+        let mut b = 0;
+        while b < nb {
+            let w = _mm256_loadu_si256(qp.add(b * 32) as *const __m256i);
+            let x = _mm256_loadu_si256(ap.add(b * 32) as *const __m256i);
+            // i8·i8 über maddubs: |w| (vorzeichenlos) mal x mit dem Vorzeichen von w.
+            let p16 = _mm256_maddubs_epi16(_mm256_sign_epi8(w, w), _mm256_sign_epi8(x, w));
+            let p32 = _mm256_madd_epi16(p16, ones);
+            // Untere Hälfte: Gruppe 2b, obere: Gruppe 2b+1.
+            let d = *ad.get_unchecked(b);
+            let s = _mm256_setr_m128(
+                _mm_set1_ps(*sc.get_unchecked(2 * b) * d),
+                _mm_set1_ps(*sc.get_unchecked(2 * b + 1) * d),
+            );
+            if b & 1 == 0 {
+                acc0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p32), s, acc0);
+            } else {
+                acc1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p32), s, acc1);
+            }
+            b += 1;
         }
-        b += 1;
+        let acc = _mm256_add_ps(acc0, acc1);
+        let lo = _mm256_castps256_ps128(acc);
+        let hi = _mm256_extractf128_ps(acc, 1);
+        let s = _mm_add_ps(lo, hi);
+        let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+        let s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+        _mm_cvtss_f32(s)
     }
-    let acc = _mm256_add_ps(acc0, acc1);
-    let lo = _mm256_castps256_ps128(acc);
-    let hi = _mm256_extractf128_ps(acc, 1);
-    let s = _mm_add_ps(lo, hi);
-    let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
-    let s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
-    _mm_cvtss_f32(s)
 }
 
 #[inline(always)]

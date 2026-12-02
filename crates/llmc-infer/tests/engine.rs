@@ -2,6 +2,10 @@
 //! Ergebnisse gegen llama.cpp, die Wege durch den KV-Cache und der Umgang
 //! mit defekten Dateien.
 
+// Prüfwerkzeug, kein Produktcode: ein Abbruch mit Meldung ist hier das gewünschte Verhalten.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+
 mod common;
 
 use common::{golden_tokens, tiny_model, Faults, TempFile, VARIANTS};

@@ -1,4 +1,8 @@
 //! Baut einen festen Beispielverlauf mit einer Vorlage (zum Vergleich mit Jinja).
+
+// Prüfwerkzeug, kein Produktcode: ein Abbruch mit Meldung ist hier das gewünschte Verhalten.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use llmc_infer::{ChatTemplate, Msg, Role};
 fn main() {
     let a: Vec<String> = std::env::args().collect();

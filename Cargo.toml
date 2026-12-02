@@ -1,10 +1,11 @@
 [workspace]
-resolver = "2"
+resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
+license = "MIT OR Apache-2.0"
 rust-version = "1.95"
 repository = "https://github.com/nicolasasauer/llmcraft"
 
@@ -30,6 +31,19 @@ sha2 = "0.10"
 dirs = "6"
 clap = { version = "4", features = ["derive", "env"] }
 indicatif = "0.17"
+
+[workspace.lints.rust]
+# `unsafe` nur in den Modulen, die AGENTS.md nennt; dort mit `allow` und `// SAFETY:`.
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+# Code außerhalb von Tests bricht nicht ab (Tests sind über clippy.toml ausgenommen).
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+wildcard_imports = "deny"
+dbg_macro = "warn"
+todo = "warn"
 
 [profile.release]
 lto = "thin"

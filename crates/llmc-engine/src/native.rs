@@ -8,7 +8,7 @@
 use crate::local::local_models;
 use crate::{Backend, BackendHealth, ModelEntry, ModelState, DEFAULT_CONTEXT};
 use async_trait::async_trait;
-use llmc_core::{ChatRequest, Event, Fact, GpuMode, Metrics, Phase, Role};
+use llmc_core::{ChatRequest, Event, Fact, GpuMode, Metrics, Phase, Role, Sampling};
 use llmc_infer::{GenEvent, GenerateParams, Msg, SamplerConfig, Session};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -205,14 +205,8 @@ fn run(
         })
         .collect();
     let s = &req.sampling;
-    let defaults = SamplerConfig::default();
     let params = GenerateParams {
-        sampler: SamplerConfig {
-            temperature: s.temperature.unwrap_or(defaults.temperature),
-            top_p: s.top_p.unwrap_or(defaults.top_p),
-            seed: s.seed,
-            ..defaults
-        },
+        sampler: sampler_config(s),
         max_tokens: s.max_tokens.map(|n| n as usize),
         think: req.think,
         stop: s.stop.clone(),
@@ -263,4 +257,43 @@ fn run(
     m.stop_reason = Fact::known(stats.stop.as_str().to_string());
     send(Event::Done { metrics: m });
     Ok(())
+}
+
+/// Bildet die Sampling-Parameter auf den Sampler ab; fehlende Werte bleiben bei
+/// den Vorgaben des Samplers (wie llama.cpp).
+fn sampler_config(s: &Sampling) -> SamplerConfig {
+    let d = SamplerConfig::default();
+    SamplerConfig {
+        temperature: s.temperature.unwrap_or(d.temperature),
+        top_k: s.top_k.map_or(d.top_k, |k| k as usize),
+        top_p: s.top_p.unwrap_or(d.top_p),
+        min_p: s.min_p.unwrap_or(d.min_p),
+        repeat_penalty: s.repeat_penalty.unwrap_or(d.repeat_penalty),
+        repeat_last_n: s.repeat_last_n.map_or(d.repeat_last_n, |n| n as usize),
+        seed: s.seed,
+    }
+}
+
+#[cfg(test)]
+mod sampling_tests {
+    use super::sampler_config;
+    use llmc_core::Sampling;
+
+    #[test]
+    fn maps_all_fields_and_keeps_defaults() {
+        let d = sampler_config(&Sampling::default());
+        assert_eq!((d.top_k, d.min_p, d.repeat_penalty, d.repeat_last_n), (40, 0.05, 1.0, 64));
+        let c = sampler_config(&Sampling {
+            temperature: Some(0.3),
+            top_p: Some(0.9),
+            top_k: Some(0),
+            min_p: Some(0.1),
+            repeat_penalty: Some(1.2),
+            repeat_last_n: Some(128),
+            seed: Some(7),
+            ..Default::default()
+        });
+        assert_eq!((c.temperature, c.top_p, c.top_k, c.min_p), (0.3, 0.9, 0, 0.1));
+        assert_eq!((c.repeat_penalty, c.repeat_last_n, c.seed), (1.2, 128, Some(7)));
+    }
 }

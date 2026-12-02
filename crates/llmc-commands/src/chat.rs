@@ -29,6 +29,18 @@ pub struct ChatArgs {
     pub temperature: Option<f32>,
     #[serde(default)]
     pub top_p: Option<f32>,
+    /// 0 = aus.
+    #[serde(default)]
+    pub top_k: Option<u32>,
+    /// 0 = aus.
+    #[serde(default)]
+    pub min_p: Option<f32>,
+    /// 1 = aus.
+    #[serde(default)]
+    pub repeat_penalty: Option<f32>,
+    /// Fenster der Wiederholungsstrafe in Tokens.
+    #[serde(default)]
+    pub repeat_last_n: Option<u32>,
     #[serde(default)]
     pub max_tokens: Option<u32>,
     #[serde(default)]
@@ -86,10 +98,25 @@ fn check_sampling(args: &ChatArgs) -> Result<(), CmdError> {
     if args.max_tokens == Some(0) {
         return Err(CmdError::invalid("max_tokens muss mindestens 1 sein"));
     }
+    sampling(args).validate().map_err(CmdError::invalid)?;
     if args.context_length.is_some_and(|c| !(256..=1_048_576).contains(&c)) {
         return Err(CmdError::invalid("context_length muss zwischen 256 und 1048576 liegen"));
     }
     Ok(())
+}
+
+fn sampling(args: &ChatArgs) -> Sampling {
+    Sampling {
+        temperature: args.temperature,
+        top_p: args.top_p,
+        top_k: args.top_k,
+        min_p: args.min_p,
+        repeat_penalty: args.repeat_penalty,
+        repeat_last_n: args.repeat_last_n,
+        max_tokens: args.max_tokens,
+        seed: args.seed,
+        stop: Vec::new(),
+    }
 }
 
 pub async fn chat(ctx: &Ctx, args: ChatArgs) -> Result<ChatResult, CmdError> {
@@ -99,7 +126,7 @@ pub async fn chat(ctx: &Ctx, args: ChatArgs) -> Result<ChatResult, CmdError> {
     let req = ChatRequest {
         model: model.id.clone(),
         messages,
-        sampling: Sampling { temperature: args.temperature, top_p: args.top_p, max_tokens: args.max_tokens, seed: args.seed, stop: Vec::new() },
+        sampling: sampling(&args),
         load: LoadOptions { context_length: args.context_length, gpu: args.gpu },
         think: args.think,
     };
@@ -155,6 +182,10 @@ command!(
             },
             "temperature": schema::number("Temperatur", 0.0, 2.0),
             "top_p": schema::number("top-p", 0.0, 1.0),
+            "top_k": schema::integer("top-k: nur die k wahrscheinlichsten Tokens; 0 = aus", 0, u32::MAX as u64),
+            "min_p": schema::number("min-p: Mindestanteil an der höchsten Wahrscheinlichkeit; 0 = aus", 0.0, 1.0),
+            "repeat_penalty": schema::number("Wiederholungsstrafe; 1 = aus, größer als 0", 0.0, 10.0),
+            "repeat_last_n": schema::integer("Fenster der Wiederholungsstrafe in Tokens; 0 = aus", 0, u32::MAX as u64),
             "max_tokens": schema::integer("Höchstzahl erzeugter Tokens", 1, 1_048_576),
             "seed": schema::integer("Seed", 0, u64::MAX),
             "context_length": schema::integer("Kontextlänge in Tokens (wirkt beim Laden)", 256, 1_048_576),
@@ -190,5 +221,16 @@ mod tests {
     fn out_of_range_sampling_is_rejected() {
         let a = ChatArgs { temperature: Some(5.0), ..Default::default() };
         assert!(check_sampling(&a).is_err());
+    }
+
+    #[test]
+    fn new_sampling_args_pass_through_and_are_checked() {
+        let a: ChatArgs = serde_json::from_value(json!({"model": "m", "top_k": 20, "min_p": 0.05, "repeat_penalty": 1.1, "repeat_last_n": 64})).unwrap();
+        assert!(check_sampling(&a).is_ok());
+        let s = sampling(&a);
+        assert_eq!((s.top_k, s.min_p, s.repeat_penalty, s.repeat_last_n), (Some(20), Some(0.05), Some(1.1), Some(64)));
+        for bad in [ChatArgs { min_p: Some(1.5), ..Default::default() }, ChatArgs { repeat_penalty: Some(0.0), ..Default::default() }] {
+            assert!(check_sampling(&bad).is_err());
+        }
     }
 }

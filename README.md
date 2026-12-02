@@ -115,6 +115,8 @@ claude mcp add llmcraft -- C:\Pfad\zu\llmcraft-mcp.exe
 
 Modellnamen tragen das Backend als Präfix (`llmcraft/Qwen3-8B-Q4_K_M`, `ollama/qwen3:8b`). Ohne Präfix wird ein Name aufgelöst, solange er eindeutig ist. Ist dieselbe Datei über mehrere Backends erreichbar, gewinnt die eigene Engine. Alte Namen mit `llamacpp/` laufen ohne `llama-server` automatisch über die eigene Engine.
 
+**Sampling:** Temperatur, top-p, top-k, min-p, Wiederholungsstrafe (`repeat_penalty`) mit Fenster (`repeat_last_n`), Seed, Höchstzahl der Tokens und Stopptexte gelten für alle Backends: in der Werkbank (Inspector, „Sampling: eigene Werte“), bei `run` (`--top-k`, `--min-p`, `--repeat-penalty`, `--repeat-last-n` …), in `chat.send` und in `serve`. Nicht gesetzt heißt immer: Vorgabe des Backends. Werte außerhalb ihrer Grenzen werden abgelehnt (etwa top-p und min-p nur zwischen 0 und 1, Wiederholungsstrafe größer als 0 und höchstens 10). LM Studio kennt weder min-p noch das Fenster der Strafe; eine Anfrage damit wird mit Grund abgelehnt, statt die Werte still zu übergehen.
+
 Die fremden Backends sind reine Umstiegshilfen. Laufen sie nicht, erscheint das nur als Hinweis und blockiert nichts.
 
 ## API-Server
@@ -124,7 +126,7 @@ llmcraft-cli serve                       # http://127.0.0.1:11500/v1
 llmcraft-cli serve --host 0.0.0.0 --token geheim   # im Heimnetz, nur mit Token
 ```
 
-OpenAI-kompatibel: `GET /v1/models`, `POST /v1/chat/completions` mit und ohne Streaming. Denkschritte kommen getrennt als `reasoning_content`, `stream_options.include_usage` liefert die Tokenzahlen. `stop` wird unterstützt. Nicht unterstützte Parameter, die das Ergebnis ändern würden (`n > 1`, `tools`, `logprobs`, `response_format` außer Text, Bilder), werden mit `400` und Grund abgelehnt, unbekannte Zusatzfelder toleriert.
+OpenAI-kompatibel: `GET /v1/models`, `POST /v1/chat/completions` mit und ohne Streaming. Denkschritte kommen getrennt als `reasoning_content`, `stream_options.include_usage` liefert die Tokenzahlen. `stop` wird unterstützt, dazu wie bei llama-server und vLLM die Zusatzfelder `top_k` (`-1` oder `0` = aus), `min_p`, `repeat_penalty` (oder `repetition_penalty`) und `repeat_last_n`. Nicht unterstützte Parameter, die das Ergebnis ändern würden (`n > 1`, `tools`, `logprobs`, `response_format` außer Text, Bilder, `frequency_penalty` und `presence_penalty` ungleich 0), werden mit `400` und Grund abgelehnt, ebenso Werte außerhalb ihrer Grenzen oder vom falschen Typ. Unbekannte Zusatzfelder werden toleriert.
 
 Auf localhost muss der `Host`-Kopf der Anfrage zu localhost passen; das schützt vor Webseiten, die den Browser per DNS-Rebinding auf den lokalen Server lenken. Trennt ein Client die Verbindung, endet die Rechnung.
 

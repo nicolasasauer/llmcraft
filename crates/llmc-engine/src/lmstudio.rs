@@ -1,12 +1,17 @@
 //! Adapter für einen laufenden LM-Studio-Server (REST-API v0).
 
 use crate::sse::{base_metrics, openai_messages, openai_tools, pump_openai};
-use crate::{http, Backend, BackendHealth, ModelEntry, ModelState};
+use crate::{http, Backend, BackendHealth, LoadReport, ModelEntry, ModelState};
 use async_trait::async_trait;
-use llmc_core::{ChatRequest, Event, Fact, GpuMode, Phase, Sampling};
+use llmc_core::{ChatRequest, Event, Fact, GpuMode, LoadOptions, Phase, Sampling};
 use serde_json::{json, Value};
 use std::time::Instant;
 use tokio::sync::mpsc;
+
+/// Abgelehnt statt still ignoriert: LM Studio verwaltet das Laden selbst.
+const LMS_RESIDENCY: &str = "LM Studio lädt, entlädt und hält Modelle nur selbst (`lms load` / `lms unload`, \
+                             Haltedauer in LM Studio einstellen); keep_alive, Vorwärmen und Anheften gehen über \
+                             dieses Backend nicht";
 
 pub struct LmStudio {
     base: String,
@@ -83,6 +88,8 @@ impl Backend for LmStudio {
                         m["loaded_context_length"].as_u64().or(m["max_context_length"].as_u64()),
                         "LM Studio nennt die Kontextlänge nicht",
                     ),
+                    pinned: Fact::unsupported("LM Studio kennt kein Anheften"),
+                    keep_alive_remaining_s: Fact::unsupported("LM Studio meldet keine Haltedauer"),
                     thinking: Fact::unsupported("LM Studio meldet die Fähigkeit nicht"),
                     tools: match caps {
                         Some(c) => Fact::known(c.contains(&"tool_use")),
@@ -95,9 +102,25 @@ impl Backend for LmStudio {
             .collect())
     }
 
+    async fn load(&self, _model: &str, _opts: &LoadOptions, _pin: bool) -> Result<LoadReport, String> {
+        Err(LMS_RESIDENCY.into())
+    }
+
+    async fn unload(&self, _model: &str) -> Result<bool, String> {
+        Err(LMS_RESIDENCY.into())
+    }
+
+    async fn set_pinned(&self, _model: &str, _pinned: bool) -> Result<(), String> {
+        Err(LMS_RESIDENCY.into())
+    }
+
     async fn chat(&self, req: ChatRequest, tx: mpsc::Sender<Event>) {
         // Abgelehnt statt still ignoriert: LM Studio übernimmt Kontext und GPU
         // nur beim Laden, nicht pro Anfrage.
+        if req.load.keep_alive.is_some() {
+            let _ = tx.send(Event::Error { message: LMS_RESIDENCY.into() }).await;
+            return;
+        }
         if req.load.context_length.is_some() || req.load.gpu != GpuMode::Auto {
             let _ = tx
                 .send(Event::Error {

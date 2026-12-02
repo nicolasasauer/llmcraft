@@ -292,8 +292,9 @@ async fn one_run(ctx: &Ctx, model: &ModelEntry, context: u32, gpu: GpuMode, prom
         model: model.id.clone(),
         messages: vec![ChatMessage::new(Role::User, prompt)],
         sampling: Sampling { temperature: Some(0.7), max_tokens: Some(gen), seed: Some(seed), ..Default::default() },
-        load: LoadOptions { context_length: Some(context), gpu },
+        load: LoadOptions { context_length: Some(context), gpu, keep_alive: None },
         think: None,
+        tools: Vec::new(),
     };
     let start = Instant::now();
     let mut first: Option<f64> = None;
@@ -328,7 +329,14 @@ async fn one_run(ctx: &Ctx, model: &ModelEntry, context: u32, gpu: GpuMode, prom
                     stop_reason: m.stop_reason,
                 });
             }
-            Some(Event::Status { .. } | Event::Heartbeat) => {}
+            // Der Bench schickt keine Tools; Tool-Ereignisse kommen nicht vor.
+            Some(
+                Event::Status { .. }
+                | Event::Heartbeat
+                | Event::ToolCall { .. }
+                | Event::ToolResult { .. }
+                | Event::ApprovalNeeded { .. },
+            ) => {}
         }
     }
 }
@@ -440,6 +448,8 @@ mod tests {
             disk_bytes: Fact::unknown("-"),
             vram_bytes: Fact::unknown("-"),
             context_length: ctx,
+            pinned: Fact::unknown("-"),
+            keep_alive_remaining_s: Fact::unknown("-"),
             thinking: Fact::unknown("-"),
             tools: Fact::unknown("-"),
             path: None,

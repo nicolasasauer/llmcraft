@@ -20,6 +20,7 @@ mod doctor;
 mod hub;
 mod links;
 mod models;
+mod residency;
 pub mod schema;
 
 pub use bench::{bench, BenchArgs, BenchPoint, BenchReport, BenchRun, Stat};
@@ -28,6 +29,7 @@ pub use doctor::{doctor, DoctorArgs, DoctorReport};
 pub use hub::{search, SearchArgs};
 pub use links::{links, Links, LinksArgs};
 pub use models::{models, ModelsArgs};
+pub use residency::{load, pin, unload, unpin, LoadArgs, LoadResult, ModelArgs, PinResult, UnloadResult};
 pub use tokio_util::sync::CancellationToken;
 
 use async_trait::async_trait;
@@ -242,6 +244,10 @@ impl Registry {
         r.add(Box::new(models::Cmd));
         r.add(Box::new(hub::SearchCmd));
         r.add(Box::new(chat::Cmd));
+        r.add(Box::new(residency::LoadCmd));
+        r.add(Box::new(residency::UnloadCmd));
+        r.add(Box::new(residency::PinCmd));
+        r.add(Box::new(residency::UnpinCmd));
         r.add(Box::new(bench::Cmd));
         r
     }

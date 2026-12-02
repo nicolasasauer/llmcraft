@@ -1,12 +1,15 @@
 //! Adapter für einen laufenden Ollama-Server.
 
 use crate::sse::{role_name, Lines};
-use crate::{http, Backend, BackendHealth, ModelEntry, ModelState};
+use crate::{http, Backend, BackendHealth, LoadReport, ModelEntry, ModelState};
 use async_trait::async_trait;
-use llmc_core::{tool_name_for, ChatMessage, ChatRequest, Event, Fact, GpuMode, Metrics, Phase, Sampling, ToolCall, ToolDef};
+use llmc_core::{
+    tool_name_for, ChatMessage, ChatRequest, Event, Fact, GpuMode, LoadOptions, Metrics, Phase, Sampling, ToolCall, ToolDef,
+    DEFAULT_KEEP_ALIVE_SECS,
+};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 
 pub struct Ollama {
@@ -36,6 +39,88 @@ impl Ollama {
             .as_array()
             .map(|a| a.iter().filter_map(|m| Some((m["name"].as_str()?.to_string(), m.clone()))).collect())
             .unwrap_or_default())
+    }
+
+    /// `/api/generate` ohne Prompt: lädt das Modell bzw. setzt nur die
+    /// Haltedauer (`keep_alive`: Sekunden, `-1` = für immer, `0` = entladen).
+    async fn residency(&self, model: &str, keep_alive: i64, opts: Option<&LoadOptions>) -> Result<Value, String> {
+        let mut body = json!({"model": model, "keep_alive": keep_alive, "stream": false});
+        if let Some(o) = opts {
+            let mut options = serde_json::Map::new();
+            load_options(o, &mut options);
+            body["options"] = Value::Object(options);
+        }
+        let resp = self
+            .http
+            .post(format!("{}/api/generate", self.base))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| format!("Ollama nicht erreichbar: {e}"))?;
+        let status = resp.status();
+        let v: Value = resp.json().await.unwrap_or(Value::Null);
+        if !status.is_success() {
+            return Err(format!("Ollama: HTTP {status}: {}", v["error"].as_str().unwrap_or("ohne Grund")));
+        }
+        Ok(v)
+    }
+}
+
+/// Ladeoptionen als Ollama-`options`.
+fn load_options(o: &LoadOptions, options: &mut serde_json::Map<String, Value>) {
+    if let Some(c) = o.context_length {
+        options.insert("num_ctx".into(), json!(c));
+    }
+    match o.gpu {
+        GpuMode::Auto => {}
+        GpuMode::Max => {
+            options.insert("num_gpu".into(), json!(999));
+        }
+        GpuMode::Off => {
+            options.insert("num_gpu".into(), json!(0));
+        }
+    }
+}
+
+/// Liest einen RFC-3339-Zeitpunkt (`2024-06-04T14:38:31.83753-07:00`) als
+/// Unix-Sekunden. Bruchteile werden abgeschnitten.
+fn rfc3339_unix(t: &str) -> Option<i64> {
+    let num = |s: &str| s.parse::<i64>().ok();
+    let (date, rest) = t.split_once('T')?;
+    let mut d = date.split('-');
+    let (y, mo, day) = (num(d.next()?)?, num(d.next()?)?, num(d.next()?)?);
+    let (h, mi, sec) = (num(rest.get(0..2)?)?, num(rest.get(3..5)?)?, num(rest.get(6..8)?)?);
+    let zone = rest.get(8..)?.trim_start_matches(|c: char| c == '.' || c.is_ascii_digit());
+    let offset = match zone {
+        "Z" | "z" => 0,
+        z if z.len() == 6 => {
+            let sign = if z.starts_with('-') { -1 } else { 1 };
+            sign * (num(&z[1..3])? * 3600 + num(&z[4..6])? * 60)
+        }
+        _ => return None,
+    };
+    // Tage seit 1970 (Verfahren von Howard Hinnant).
+    let y = if mo <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * ((mo + 9) % 12) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + h * 3600 + mi * 60 + sec - offset)
+}
+
+/// Anheften und Restlaufzeit aus `expires_at` von `/api/ps`. Ollama kennt
+/// kein eigenes Anheften; `keep_alive: -1` legt den Ablauf weit in die Zukunft.
+fn residency_facts(ps: Option<&Value>) -> (Fact<bool>, Fact<u64>) {
+    let Some(p) = ps else { return (Fact::known(false), Fact::unknown("nicht geladen")) };
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    match p["expires_at"].as_str().and_then(rfc3339_unix) {
+        // Mehr als ein Jahr: so setzt Ollama "für immer".
+        Some(t) if t - now > 365 * 86_400 => {
+            (Fact::known_with_note(true, "aus expires_at abgeleitet"), Fact::unsupported("angeheftet, läuft nicht ab"))
+        }
+        Some(t) => (Fact::known_with_note(false, "aus expires_at abgeleitet"), Fact::known((t - now).max(0) as u64)),
+        None => (Fact::unknown("expires_at fehlt"), Fact::unknown("expires_at fehlt oder ist unlesbar")),
     }
 }
 
@@ -121,6 +206,8 @@ impl Backend for Ollama {
                         ps.and_then(|p| p["context_length"].as_u64()).or(d["context_length"].as_u64()),
                         "Ollama nennt die Kontextlänge hier nicht",
                     ),
+                    pinned: residency_facts(ps).0,
+                    keep_alive_remaining_s: residency_facts(ps).1,
                     thinking: cap("thinking"),
                     tools: cap("tools"),
                     path: None,
@@ -128,6 +215,45 @@ impl Backend for Ollama {
                 })
             })
             .collect())
+    }
+
+    async fn load(&self, model: &str, opts: &LoadOptions, pin: bool) -> Result<LoadReport, String> {
+        opts.check()?;
+        let keep_alive = match (pin, opts.keep_alive) {
+            (true, _) => -1,
+            (false, Some(0)) => return Err("keep_alive 0 beim Vorwärmen würde das Modell sofort wieder entladen".into()),
+            (false, k) => k.unwrap_or(DEFAULT_KEEP_ALIVE_SECS) as i64,
+        };
+        let was_loaded = self.loaded().await?.contains_key(model);
+        let v = self.residency(model, keep_alive, Some(opts)).await?;
+        let ctx = self.loaded().await.ok().and_then(|l| l.get(model).and_then(|p| p["context_length"].as_u64()));
+        let notes = if pin { vec!["in Ollama mit keep_alive -1 angeheftet".to_string()] } else { Vec::new() };
+        Ok(LoadReport {
+            load_ms: match v["load_duration"].as_u64() {
+                _ if was_loaded => Fact::known_with_note(0.0, "war schon geladen"),
+                Some(ns) => Fact::known(ns as f64 / 1e6),
+                None => Fact::unknown("Ollama meldet load_duration nicht"),
+            },
+            context_length: Fact::from_option(ctx, "Ollama nennt die Kontextlänge hier nicht"),
+            notes,
+        })
+    }
+
+    async fn unload(&self, model: &str) -> Result<bool, String> {
+        if !self.loaded().await?.contains_key(model) {
+            return Ok(false);
+        }
+        self.residency(model, 0, None).await?;
+        Ok(true)
+    }
+
+    async fn set_pinned(&self, model: &str, pinned: bool) -> Result<(), String> {
+        if !self.loaded().await?.contains_key(model) {
+            return Err("das Modell ist in Ollama nicht geladen; erst mit models.load laden (dort geht auch pin: true)".into());
+        }
+        // Ollama kennt kein Lösen: die Haltedauer geht auf die Vorgabe zurück.
+        let keep_alive = if pinned { -1 } else { DEFAULT_KEEP_ALIVE_SECS as i64 };
+        self.residency(model, keep_alive, None).await.map(|_| ())
     }
 
     async fn chat(&self, req: ChatRequest, tx: mpsc::Sender<Event>) {
@@ -149,18 +275,7 @@ impl Backend for Ollama {
         }
 
         let mut options = sampling_options(&req.sampling);
-        if let Some(c) = req.load.context_length {
-            options.insert("num_ctx".into(), json!(c));
-        }
-        match req.load.gpu {
-            GpuMode::Auto => {}
-            GpuMode::Max => {
-                options.insert("num_gpu".into(), json!(999));
-            }
-            GpuMode::Off => {
-                options.insert("num_gpu".into(), json!(0));
-            }
-        }
+        load_options(&req.load, &mut options);
         let messages = match ollama_messages(&req.messages) {
             Ok(m) => m,
             Err(e) => {
@@ -172,6 +287,10 @@ impl Backend for Ollama {
         if let Some(t) = think {
             body["think"] = json!(t);
         }
+        if let Some(k) = req.load.keep_alive {
+            body["keep_alive"] = json!(k);
+        }
+
         // Kann das Modell keine Tools, lehnt Ollama mit Grund ab; der kommt als Fehler durch.
         if !req.tools.is_empty() {
             body["tools"] = req.tools.iter().map(ToolDef::to_openai).collect();
@@ -329,8 +448,16 @@ fn metrics(v: &Value, start: Instant, first: Option<Instant>) -> Metrics {
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_host, ollama_messages};
+    use super::{normalize_host, ollama_messages, rfc3339_unix};
     use llmc_core::{ChatMessage, ToolCall};
+
+    #[test]
+    fn reads_expires_at() {
+        assert_eq!(rfc3339_unix("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(rfc3339_unix("2024-06-04T14:38:31.83753-07:00"), Some(1_717_537_111));
+        assert_eq!(rfc3339_unix("2000-03-01T00:00:00+01:00"), Some(951_865_200));
+        assert_eq!(rfc3339_unix("gestern"), None);
+    }
 
     #[test]
     fn history_with_tools() {

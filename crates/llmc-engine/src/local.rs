@@ -132,6 +132,8 @@ fn entry_from_file(backend: &'static str, id: String, path: PathBuf) -> ModelEnt
         disk_bytes: Fact::known(size),
         vram_bytes: Fact::unknown("nicht geladen"),
         context_length: ctx,
+        pinned: Fact::unsupported("dieses Backend kennt kein Anheften"),
+        keep_alive_remaining_s: Fact::unsupported("dieses Backend kennt keine Haltedauer"),
         thinking,
         tools,
         path: Some(path),

@@ -324,7 +324,7 @@ impl Workbench {
             model: entry.id.clone(),
             messages: history,
             sampling: self.sampling(),
-            load: LoadOptions { context_length: (self.ctx_len > 0).then_some(self.ctx_len), gpu: self.gpu },
+            load: LoadOptions { context_length: (self.ctx_len > 0).then_some(self.ctx_len), gpu: self.gpu, keep_alive: None },
             think: match self.think {
                 Think::Auto => None,
                 Think::On => Some(true),

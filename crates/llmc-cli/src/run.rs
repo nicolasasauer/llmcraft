@@ -169,7 +169,7 @@ async fn turn(
         model: model.id.clone(),
         messages: history.to_vec(),
         sampling: sampling(args),
-        load: LoadOptions { context_length: args.ctx, gpu: args.gpu },
+        load: LoadOptions { context_length: args.ctx, gpu: args.gpu, keep_alive: None },
         think: if args.think {
             Some(true)
         } else if args.no_think {

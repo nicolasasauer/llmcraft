@@ -1,58 +1,75 @@
 //! Die eigene Engine (`llmcraft`): GGUF-Modelle direkt im Prozess rechnen,
 //! ohne llama.cpp, Ollama oder LM Studio.
 //!
-//! Ein Modell bleibt geladen, solange dieselben Ladeoptionen gefragt sind.
-//! Folgefragen nutzen den KV-Cache des gemeinsamen Verlaufsanfangs weiter,
-//! sodass nur die neue Nachricht gerechnet werden muss.
+//! Mehrere Modelle können gleichzeitig geladen sein (siehe [`crate::pool`]):
+//! je Modell eine Warteschlange, eine Haltedauer (`keep_alive`) und optional
+//! angeheftet. Ein Modell bleibt geladen, solange derselbe Kontext gefragt
+//! ist; Folgefragen nutzen den KV-Cache des gemeinsamen Verlaufsanfangs
+//! weiter, sodass nur die neue Nachricht gerechnet werden muss.
 
-use crate::local::local_models;
-use crate::{Backend, BackendHealth, ModelEntry, ModelState, DEFAULT_CONTEXT};
+use crate::local::{gguf_total_size, local_models};
+use crate::pool::{Lease, Limits, Pool};
+use crate::{Backend, BackendHealth, LoadReport, ModelEntry, ModelState, DEFAULT_CONTEXT};
 use async_trait::async_trait;
-use llmc_core::{ChatRequest, Event, Fact, GpuMode, Metrics, Phase, Role, Sampling, ToolCall};
+use llmc_core::{ChatRequest, Event, Fact, GpuMode, LoadOptions, Metrics, Phase, Role, Sampling, ToolCall, DEFAULT_KEEP_ALIVE_SECS};
 use llmc_infer::{CallMsg, GenEvent, GenerateParams, Msg, SamplerConfig, Session, StopReason, Tool};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Instant;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
-struct Loaded {
-    path: PathBuf,
-    /// Der angefragte Kontext. Das Modell kann weniger hergeben (dann steht
-    /// der wirkliche Wert in der Session); verglichen wird mit der Anfrage,
-    /// sonst lüde jede Folgefrage das Modell neu.
-    requested_ctx: usize,
-    session: Session,
-}
+/// Vorgabe für die Zahl gleichzeitig geladener Modelle.
+const DEFAULT_MAX_MODELS: usize = 3;
+/// Obergrenze für `LLMCRAFT_MAX_MODELS`.
+const MAX_MODELS_LIMIT: usize = 16;
 
 pub struct Native {
-    loaded: Arc<Mutex<Option<Loaded>>>,
-    /// Welche Datei mit welchem Kontext geladen ist; ohne auf eine laufende
-    /// Antwort warten zu müssen.
-    status: Arc<Mutex<Option<(PathBuf, usize)>>>,
-    /// Beendet eine laufende Antwort (beim Herunterfahren).
+    /// Geladene Modelle; beim ersten Gebrauch angelegt, weil dafür der
+    /// Arbeitsspeicher abgefragt und ein Hintergrund-Thread gestartet wird.
+    pool: OnceLock<Arc<Pool<Session>>>,
+    /// Beendet laufende und wartende Antworten (beim Herunterfahren).
     cancel: Arc<AtomicBool>,
 }
 
-/// Sperrt den Engine-Zustand. Ist ein früherer Lauf abgestürzt, wird das
-/// Modell verworfen und frisch geladen, statt die Engine für immer zu sperren.
-fn lock_loaded(m: &Mutex<Option<Loaded>>) -> MutexGuard<'_, Option<Loaded>> {
-    m.lock().unwrap_or_else(|poisoned| {
-        let mut g = poisoned.into_inner();
-        *g = None;
-        m.clear_poison();
-        g
-    })
+/// Grenzen aus der Umgebung: `LLMCRAFT_MAX_MODELS` (Anzahl, Vorgabe 3,
+/// höchstens 16) und `LLMCRAFT_MODEL_MEMORY` (GiB, Vorgabe drei Viertel des
+/// Arbeitsspeichers; ist der unbekannt, gilt nur die Anzahl).
+fn limits_from_env() -> Limits {
+    let max_models = std::env::var("LLMCRAFT_MAX_MODELS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, MAX_MODELS_LIMIT))
+        .unwrap_or(DEFAULT_MAX_MODELS);
+    let max_bytes = match std::env::var("LLMCRAFT_MODEL_MEMORY").ok().and_then(|v| v.trim().parse::<f64>().ok()) {
+        Some(gib) if gib > 0.0 => Some((gib * (1u64 << 30) as f64) as u64),
+        _ => llmc_hw::memory().total_bytes.get().map(|t| t / 4 * 3),
+    };
+    Limits { max_models, max_bytes }
 }
 
 impl Native {
     pub fn new() -> Self {
-        Self { loaded: Arc::new(Mutex::new(None)), status: Arc::new(Mutex::new(None)), cancel: Arc::new(AtomicBool::new(false)) }
+        Self { pool: OnceLock::new(), cancel: Arc::new(AtomicBool::new(false)) }
+    }
+
+    fn pool(&self) -> &Arc<Pool<Session>> {
+        self.pool
+            .get_or_init(|| Pool::with_reaper(limits_from_env(), Duration::from_secs(DEFAULT_KEEP_ALIVE_SECS as u64)))
     }
 
     /// Was die Engine auf diesem Rechner nutzt.
     pub fn describe() -> String {
         format!("eigene Engine · CPU · {} Threads · Rechenkern {}", llmc_infer::threads(), llmc_infer::kernel().name())
+    }
+
+    /// Pfad der GGUF-Datei zu einer Modell-ID.
+    async fn path_of(&self, model: &str) -> Result<PathBuf, String> {
+        let list = tokio::task::spawn_blocking(|| local_models("llmcraft")).await.map_err(|e| e.to_string())?;
+        list.into_iter()
+            .find(|m| m.id.eq_ignore_ascii_case(model))
+            .and_then(|m| m.path)
+            .ok_or_else(|| format!("keine lokale GGUF-Datei {model:?}"))
     }
 }
 
@@ -80,97 +97,162 @@ impl Backend for Native {
 
     async fn models(&self) -> Result<Vec<ModelEntry>, String> {
         let mut list = tokio::task::spawn_blocking(|| local_models("llmcraft")).await.map_err(|e| e.to_string())?;
-        if let Ok(guard) = self.status.lock() {
-            if let Some((path, ctx)) = guard.as_ref() {
-                for m in list.iter_mut().filter(|m| m.path.as_deref() == Some(path.as_path())) {
-                    m.state = ModelState::Loaded;
-                    m.context_length = Fact::known(*ctx as u64);
-                    m.vram_bytes = Fact::unsupported("die eigene Engine rechnet auf der CPU");
-                }
-            }
+        let loaded = self.pool.get().map(|p| p.snapshot(Instant::now())).unwrap_or_default();
+        for m in list.iter_mut() {
+            m.pinned = Fact::known(false);
+            m.keep_alive_remaining_s = Fact::unknown("nicht geladen");
+            let Some(info) = m.path.as_ref().and_then(|p| loaded.get(p)) else { continue };
+            m.state = ModelState::Loaded;
+            m.context_length = if info.context > 0 { Fact::known(info.context as u64) } else { Fact::unknown("lädt gerade") };
+            m.vram_bytes = Fact::unsupported("die eigene Engine rechnet auf der CPU");
+            m.pinned = Fact::known(info.pinned);
+            m.keep_alive_remaining_s = match info.expires_in {
+                Some(d) => Fact::known(d.as_secs()),
+                None if info.pinned => Fact::unsupported("angeheftet, läuft nicht ab"),
+                None => Fact::unknown(format!(
+                    "rechnet gerade ({} warten); danach {} s",
+                    info.queued,
+                    info.keep_alive.as_secs()
+                )),
+            };
         }
         Ok(list)
     }
 
     async fn chat(&self, req: ChatRequest, tx: mpsc::Sender<Event>) {
         let start = Instant::now();
-        let entry = match self.models().await {
-            Ok(list) => list.into_iter().find(|m| m.id.eq_ignore_ascii_case(&req.model)),
-            Err(e) => {
-                let _ = tx.send(Event::Error { message: e }).await;
+        if let Err(message) = req.load.check() {
+            let _ = tx.send(Event::Error { message }).await;
+            return;
+        }
+        let path = match self.path_of(&req.model).await {
+            Ok(p) => p,
+            Err(message) => {
+                let _ = tx.send(Event::Error { message }).await;
                 return;
             }
         };
-        let Some(path) = entry.and_then(|e| e.path) else {
-            let _ = tx.send(Event::Error { message: format!("keine lokale GGUF-Datei {:?}", req.model) }).await;
-            return;
-        };
-        let loaded = self.loaded.clone();
-        let status = self.status.clone();
+        let pool = self.pool().clone();
         let tx2 = tx.clone();
         let cancel = self.cancel.clone();
-        let status2 = status.clone();
-        let result = tokio::task::spawn_blocking(move || run(&loaded, &status, &cancel, path, req, &tx2, start)).await;
+        let result = tokio::task::spawn_blocking(move || run(&pool, &cancel, path, req, &tx2, start)).await;
         match result {
             Ok(Ok(())) => {}
             Ok(Err(message)) => {
                 let _ = tx.send(Event::Error { message }).await;
             }
             Err(e) => {
-                // Die Rechnung ist abgestürzt: Modell verwerfen, damit die
-                // nächste Anfrage sauber neu lädt.
-                *lock_loaded(&self.loaded) = None;
-                *status2.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                // Die Rechnung ist abgestürzt; der Pool hat das Modell
+                // verworfen, die nächste Anfrage lädt sauber neu.
                 let _ = tx.send(Event::Error { message: format!("Engine abgestürzt, Modell wurde entladen: {e}") }).await;
             }
         }
     }
 
+    async fn load(&self, model: &str, opts: &LoadOptions, pin: bool) -> Result<LoadReport, String> {
+        opts.check()?;
+        if opts.keep_alive == Some(0) && !pin {
+            return Err("keep_alive 0 beim Vorwärmen würde das Modell sofort wieder entladen".into());
+        }
+        let path = self.path_of(model).await?;
+        let (pool, cancel, opts) = (self.pool().clone(), self.cancel.clone(), opts.clone());
+        tokio::task::spawn_blocking(move || {
+            let start = Instant::now();
+            let alive = || !cancel.load(Ordering::SeqCst);
+            let mut notes = Vec::new();
+            let mut lease = pool.acquire(&path, &mut |_| alive())?;
+            if let Some(k) = opts.keep_alive {
+                lease.set_keep_alive(Duration::from_secs(k as u64));
+            }
+            let ctx = opts.context_length.unwrap_or(DEFAULT_CONTEXT) as usize;
+            let mut collect = |ev: Event| {
+                if let Event::Status { note: Some(n), .. } = ev {
+                    notes.push(n);
+                }
+                true
+            };
+            let reloaded = ensure_loaded(&mut lease, &path, ctx, opts.gpu, &mut collect, &alive)?;
+            if pin {
+                lease.pin();
+            }
+            let context = lease.model().map(|m| m.context as u64);
+            drop(lease);
+            Ok(LoadReport {
+                load_ms: if reloaded {
+                    Fact::known(start.elapsed().as_secs_f64() * 1000.0)
+                } else {
+                    Fact::known_with_note(0.0, "war schon geladen")
+                },
+                context_length: Fact::from_option(context, "nicht ermittelt"),
+                notes,
+            })
+        })
+        .await
+        .map_err(|e| format!("Engine abgestürzt beim Laden: {e}"))?
+    }
+
+    async fn unload(&self, model: &str) -> Result<bool, String> {
+        let path = self.path_of(model).await?;
+        match self.pool.get() {
+            Some(pool) => {
+                let pool = pool.clone();
+                tokio::task::spawn_blocking(move || pool.unload(&path)).await.map_err(|e| e.to_string())?
+            }
+            None => Ok(false),
+        }
+    }
+
+    async fn set_pinned(&self, model: &str, pinned: bool) -> Result<(), String> {
+        let path = self.path_of(model).await?;
+        self.pool().set_pinned(&path, pinned)
+    }
+
     async fn shutdown(&self) {
-        // Eine laufende Antwort beenden, dann erst das Modell freigeben;
-        // sonst wartete das Beenden auf das Ende der Antwort.
+        // Laufende und wartende Antworten beenden, dann erst die Modelle
+        // freigeben; sonst wartete das Beenden auf das Ende der Antworten.
+        let Some(pool) = self.pool.get().cloned() else { return };
         self.cancel.store(true, Ordering::SeqCst);
-        let (loaded, status, cancel) = (self.loaded.clone(), self.status.clone(), self.cancel.clone());
+        let cancel = self.cancel.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            *lock_loaded(&loaded) = None;
-            *status.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            pool.clear_when_idle();
             cancel.store(false, Ordering::SeqCst);
         })
         .await;
     }
 }
 
-/// Läuft in einem Blocking-Thread: laden (falls nötig), Prompt rechnen, Tokens senden.
-fn run(
-    loaded: &Mutex<Option<Loaded>>,
-    status: &Mutex<Option<(PathBuf, usize)>>,
-    cancel: &AtomicBool,
-    path: PathBuf,
-    req: ChatRequest,
-    tx: &mpsc::Sender<Event>,
-    start: Instant,
-) -> Result<(), String> {
-    let send = |ev: Event| tx.blocking_send(ev).is_ok();
-    let ctx = req.load.context_length.unwrap_or(DEFAULT_CONTEXT) as usize;
+/// Lädt das Modell in die Spur, falls nötig, und verdrängt dabei andere.
+/// Meldet Ladeschritte über `send`. `true`, wenn neu geladen wurde.
+fn ensure_loaded(
+    lease: &mut Lease<Session>,
+    path: &Path,
+    ctx: usize,
+    gpu: GpuMode,
+    send: &mut dyn FnMut(Event) -> bool,
+    alive: &dyn Fn() -> bool,
+) -> Result<bool, String> {
     if ctx == 0 {
         return Err("Kontextlänge 0 ist nicht möglich".into());
     }
-    let mut guard = lock_loaded(loaded);
-    if cancel.load(Ordering::SeqCst) {
-        return Err("abgebrochen: LLM Craft wird beendet".into());
+    if lease.model().is_some_and(|m| m.requested_ctx == ctx) {
+        return Ok(false);
     }
-
-    let load_start = Instant::now();
-    let reload = !matches!(guard.as_ref(), Some(l) if l.path == path && l.requested_ctx == ctx);
-    if reload {
-        *guard = None; // altes Modell zuerst freigeben
-        *status.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        let mut note = format!("lädt {} mit {ctx} Tokens Kontext", path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default());
-        if req.load.gpu == GpuMode::Max {
-            note.push_str(" (GPU: die eigene Engine rechnet derzeit auf der CPU)");
-        }
-        send(Event::status_note(Phase::LoadingModel, note));
-        let session = Session::load(&path, ctx)?;
+    let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    send(Event::status_note(Phase::LoadingModel, format!("lädt {} mit {ctx} Tokens Kontext", name(path))));
+    let estimate = gguf_total_size(path);
+    let mut evicted = Vec::new();
+    let result = lease.ensure(ctx, estimate, &mut |gone| evicted.push(name(gone)), alive, || {
+        let session = Session::load(path, ctx)?;
+        let context = session.context();
+        let bytes = estimate + session.cache_bytes() as u64;
+        Ok((session, context, bytes))
+    });
+    for n in evicted {
+        send(Event::status_note(Phase::LoadingModel, format!("{n} entladen, um Platz zu schaffen")));
+    }
+    let reloaded = result?;
+    if reloaded {
+        let session = &lease.model().expect("eben geladen").model;
         if session.context() < ctx {
             send(Event::status_note(
                 Phase::LoadingModel,
@@ -183,11 +265,46 @@ fn run(
                 format!("Hinweis: Vorzerlegung {pre:?} des Tokenizers ist unbekannt und wird wie GPT-2 behandelt; Antworten können leiden"),
             ));
         }
-        *status.lock().unwrap_or_else(|e| e.into_inner()) = Some((path.clone(), session.context()));
-        *guard = Some(Loaded { path: path.clone(), requested_ctx: ctx, session });
+        if gpu == GpuMode::Max {
+            send(Event::status_note(Phase::LoadingModel, "GPU: die eigene Engine rechnet derzeit auf der CPU"));
+        }
     }
+    Ok(reloaded)
+}
+
+/// Läuft in einem Blocking-Thread: anstellen, laden (falls nötig), Prompt
+/// rechnen, Tokens senden.
+fn run(
+    pool: &Arc<Pool<Session>>,
+    cancel: &AtomicBool,
+    path: PathBuf,
+    req: ChatRequest,
+    tx: &mpsc::Sender<Event>,
+    start: Instant,
+) -> Result<(), String> {
+    let send = |ev: Event| tx.blocking_send(ev).is_ok();
+    let alive = || !cancel.load(Ordering::SeqCst) && !tx.is_closed();
+    let ctx = req.load.context_length.unwrap_or(DEFAULT_CONTEXT) as usize;
+
+    let mut last_place = 0;
+    let mut lease = pool.acquire(&path, &mut |place| {
+        if place != last_place {
+            last_place = place;
+            send(Event::status_note(Phase::Queued, format!("Platz {place} in der Warteschlange dieses Modells")));
+        }
+        alive()
+    })?;
+    if cancel.load(Ordering::SeqCst) {
+        return Err("abgebrochen: LLM Craft wird beendet".into());
+    }
+    if let Some(k) = req.load.keep_alive {
+        lease.set_keep_alive(Duration::from_secs(k as u64));
+    }
+
+    let load_start = Instant::now();
+    let reload = ensure_loaded(&mut lease, &path, ctx, req.load.gpu, &mut |ev| send(ev), &alive)?;
     let load_ms = load_start.elapsed().as_secs_f64() * 1000.0;
-    let session = &mut guard.as_mut().expect("eben geladen").session;
+    let session = &mut lease.model().expect("eben geladen").model;
 
     send(Event::status(Phase::Accepted));
     send(Event::status_note(Phase::ProcessingPrompt, format!("Vorlage: {}", session.template.name())));
@@ -231,7 +348,6 @@ fn run(
     let mut n_calls = 0usize;
     // Eindeutig über Anfragen hinweg, damit sich Kennungen im Verlauf nicht doppeln.
     let call_base = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-    let alive = || !cancel.load(Ordering::SeqCst) && !tx.is_closed();
     let stats = session.chat(&msgs, &params, |ev| match ev {
         // Auch während des Prompts merken, wenn niemand mehr zuhört.
         GenEvent::Prompt { .. } => alive(),
@@ -251,6 +367,9 @@ fn run(
             alive() && send(Event::ToolCall { call })
         }
     })?;
+    // Modell sofort zurückgeben: die nächste Anfrage muss nicht auf das
+    // Zusammenstellen der Messwerte warten.
+    drop(lease);
 
     let mut m = Metrics::unknown("nicht gemessen");
     m.total_ms = Fact::known(start.elapsed().as_secs_f64() * 1000.0);

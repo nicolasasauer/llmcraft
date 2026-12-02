@@ -106,6 +106,58 @@ pub enum GpuMode {
 pub struct LoadOptions {
     pub context_length: Option<u32>,
     pub gpu: GpuMode,
+    /// Wie lange das Modell nach der letzten Anfrage geladen bleibt, in
+    /// Sekunden (höchstens [`MAX_KEEP_ALIVE_SECS`]). `0` entlädt gleich nach
+    /// der Antwort. Ohne Angabe gilt der bisherige Wert des Modells, bei einem
+    /// frisch geladenen [`DEFAULT_KEEP_ALIVE_SECS`]. Unbegrenzt hält nur das
+    /// Anheften (`models.pin`).
+    #[serde(default)]
+    pub keep_alive: Option<u32>,
+}
+
+/// Obergrenze für `keep_alive`: ein Tag.
+pub const MAX_KEEP_ALIVE_SECS: u32 = 24 * 60 * 60;
+
+/// Haltedauer, wenn keine angegeben ist: fünf Minuten (wie bei Ollama).
+pub const DEFAULT_KEEP_ALIVE_SECS: u32 = 5 * 60;
+
+impl LoadOptions {
+    /// Prüft die Obergrenzen. `Err` ist eine Begründung für den Nutzer.
+    pub fn check(&self) -> Result<(), String> {
+        if self.context_length.is_some_and(|c| !(256..=1_048_576).contains(&c)) {
+            return Err("context_length muss zwischen 256 und 1048576 liegen".into());
+        }
+        if self.keep_alive.is_some_and(|k| k > MAX_KEEP_ALIVE_SECS) {
+            return Err(format!(
+                "keep_alive darf höchstens {MAX_KEEP_ALIVE_SECS} s (ein Tag) sein; länger hält nur das Anheften (models.pin)"
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Liest eine Haltedauer: Sekunden als Zahl (`300`) oder mit Einheit
+/// (`30s`, `5m`, `2h`). Negative Werte („für immer“, wie bei Ollama) werden
+/// abgelehnt: dafür gibt es das Anheften.
+pub fn parse_keep_alive(text: &str) -> Result<u32, String> {
+    let t = text.trim();
+    if t.starts_with('-') {
+        return Err("keep_alive darf nicht negativ sein; für unbegrenzt das Modell anheften (models.pin)".into());
+    }
+    let (num, factor) = match t.char_indices().last() {
+        Some((i, 's')) => (&t[..i], 1),
+        Some((i, 'm')) => (&t[..i], 60),
+        Some((i, 'h')) => (&t[..i], 3600),
+        _ => (t, 1),
+    };
+    let n: u64 = num.trim().parse().map_err(|_| format!("keep_alive {text:?} ist keine Dauer (z. B. 300, 30s, 5m, 2h)"))?;
+    let secs = n.saturating_mul(factor);
+    if secs > MAX_KEEP_ALIVE_SECS as u64 {
+        return Err(format!(
+            "keep_alive darf höchstens {MAX_KEEP_ALIVE_SECS} s (ein Tag) sein; länger hält nur das Anheften (models.pin)"
+        ));
+    }
+    Ok(secs as u32)
 }
 
 /// Sampling-Parameter. `None` heißt immer: Vorgabe des Backends.
@@ -260,6 +312,20 @@ impl Event {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keep_alive_parses_units_and_respects_the_limit() {
+        assert_eq!(parse_keep_alive("300"), Ok(300));
+        assert_eq!(parse_keep_alive("30s"), Ok(30));
+        assert_eq!(parse_keep_alive("5m"), Ok(300));
+        assert_eq!(parse_keep_alive("2h"), Ok(7200));
+        assert_eq!(parse_keep_alive("0"), Ok(0));
+        assert!(parse_keep_alive("-1").is_err());
+        assert!(parse_keep_alive("25h").is_err());
+        assert!(parse_keep_alive("bald").is_err());
+        assert!(LoadOptions { keep_alive: Some(MAX_KEEP_ALIVE_SECS + 1), ..Default::default() }.check().is_err());
+        assert!(LoadOptions { keep_alive: Some(60), ..Default::default() }.check().is_ok());
+    }
 
     #[test]
     fn plain_messages_stay_plain() {

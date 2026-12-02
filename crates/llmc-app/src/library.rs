@@ -392,7 +392,7 @@ impl Library {
                     }
                 }
             }
-            let model = format!("llamacpp/{}", llmc_hub::model_id(&first_path.expect("mindestens eine Datei")));
+            let model = format!("{}/{}", llmc_engine::NATIVE, llmc_hub::model_id(&first_path.expect("mindestens eine Datei")));
             downloads.lock()[index].state = DlState::Done(model);
             core.refresh_models();
             ctx.request_repaint();
@@ -411,7 +411,8 @@ fn verdict_tone(v: Verdict) -> Tone {
 
 fn backend_title(b: &str) -> &'static str {
     match b {
-        "llamacpp" => "Eigene GGUF-Dateien (llama.cpp)",
+        "llmcraft" => "Eigene GGUF-Dateien (eigene Engine)",
+        "llamacpp" => "Über llama-server (optional)",
         "ollama" => "Ollama",
         "lmstudio" => "LM Studio",
         _ => "Weitere",

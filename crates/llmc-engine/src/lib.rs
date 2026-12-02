@@ -1,9 +1,10 @@
 //! Inferenz-Backends hinter einer Schnittstelle.
 //!
-//! * `llamacpp`: eigene GGUF-Dateien, ausgeführt mit `llama-server` als
-//!   Unterprozess (gekapselt; später austauschbar gegen eingebundenes llama.cpp)
-//! * `ollama`, `lmstudio`: schon laufende Server als Adapter, damit man umsteigen
-//!   kann, ohne Modelle neu herunterzuladen
+//! * `llmcraft`: die eigene Engine ([`llmc_infer`]). Rechnet GGUF-Dateien im
+//!   selben Prozess, ohne fremde Programme. Das ist das Haupt-Backend.
+//! * `llamacpp`: optional, wenn ein `llama-server` vorhanden ist (z. B. für die GPU)
+//! * `ollama`, `lmstudio`: optionale Adapter für schon laufende Server, damit
+//!   man umsteigen kann, ohne Modelle neu herunterzuladen. Keines davon ist nötig.
 //!
 //! Modellnamen tragen das Backend als Präfix (`ollama/qwen3:8b`), weil zwei
 //! Backends dieselbe ID haben können. Ohne Präfix wird aufgelöst, solange der
@@ -11,10 +12,26 @@
 
 mod llamacpp;
 mod lmstudio;
+mod local;
+mod native;
 mod ollama;
 mod sse;
 
-pub use llamacpp::{gguf_total_size, local_models, LlamaCpp, DEFAULT_CONTEXT};
+pub use llamacpp::LlamaCpp;
+pub use local::gguf_total_size;
+pub use native::Native;
+
+/// Vorgabe, wenn keine Kontextlänge angegeben ist. Sonst nähme ein Backend die
+/// Trainingslänge des Modells, oft 128k und mehr, und liefe in den Speicherrand.
+pub const DEFAULT_CONTEXT: u32 = 8192;
+
+/// Backend der eigenen Engine.
+pub const NATIVE: &str = "llmcraft";
+
+/// Alle lokalen GGUF-Modelle (wie die eigene Engine sie sieht).
+pub fn local_models() -> Vec<ModelEntry> {
+    local::local_models(NATIVE)
+}
 pub use lmstudio::LmStudio;
 pub use ollama::Ollama;
 
@@ -93,7 +110,12 @@ pub struct ListResult {
 impl Engine {
     pub fn with_defaults() -> Self {
         Self {
-            backends: vec![Box::new(LlamaCpp::from_env()), Box::new(Ollama::from_env()), Box::new(LmStudio::from_env())],
+            backends: vec![
+                Box::new(Native::new()),
+                Box::new(LlamaCpp::from_env()),
+                Box::new(Ollama::from_env()),
+                Box::new(LmStudio::from_env()),
+            ],
         }
     }
 
@@ -112,6 +134,8 @@ impl Engine {
         for (b, r) in self.backends.iter().zip(results) {
             match r {
                 Ok(m) => models.extend(m),
+                // Ein optionaler Server, der nicht läuft, ist kein Fehler.
+                Err(e) if e == NOT_RUNNING => {}
                 Err(e) => errors.push((b.id().to_string(), e)),
             }
         }
@@ -123,6 +147,12 @@ impl Engine {
         llmc_core::validate_model_name(name)?;
         let list = self.list().await;
         if let Some((prefix, rest)) = name.split_once('/') {
+            // Alte Namen `llamacpp/…` laufen ohne llama-server über die eigene Engine.
+            if prefix == "llamacpp" && !list.models.iter().any(|m| m.backend == "llamacpp") {
+                if let Some(m) = list.models.iter().find(|m| m.backend == NATIVE && m.id.eq_ignore_ascii_case(rest)) {
+                    return Ok(m.clone());
+                }
+            }
             if let Some(b) = self.backends.iter().find(|b| b.id() == prefix) {
                 return list
                     .models
@@ -141,6 +171,14 @@ impl Engine {
         } else {
             exact
         };
+        // Dieselbe Datei kann über mehrere Backends erreichbar sein; ohne
+        // Präfix gewinnt die eigene Engine.
+        let native: Vec<&&ModelEntry> = candidates.iter().filter(|m| m.backend == NATIVE).collect();
+        let same_file = native.len() == 1
+            && candidates.iter().all(|m| m.backend == NATIVE || (m.path.is_some() && m.path == native[0].path));
+        if same_file {
+            return Ok((**native[0]).clone());
+        }
         match candidates.as_slice() {
             [one] => Ok((*one).clone()),
             [] => Err(format!("kein Modell passt zu {name:?} – `llmcraft-cli models` zeigt alle")),
@@ -215,6 +253,18 @@ pub(crate) fn http() -> reqwest::Client {
         .connect_timeout(Duration::from_secs(3))
         .build()
         .expect("HTTP-Client")
+}
+
+/// Antwort eines Adapters, dessen Server gar nicht läuft. Für optionale
+/// Backends ist das kein Fehler, nur ein Zustand.
+pub(crate) const NOT_RUNNING: &str = "läuft nicht";
+
+pub(crate) fn request_error(e: reqwest::Error) -> String {
+    if e.is_connect() {
+        NOT_RUNNING.to_string()
+    } else {
+        e.to_string()
+    }
 }
 
 /// Millisekunden seit `start`.

@@ -24,7 +24,7 @@ impl LmStudio {
     }
 
     async fn raw_models(&self) -> Result<Vec<Value>, String> {
-        let resp = self.http.get(format!("{}/api/v0/models", self.base)).send().await.map_err(|e| e.to_string())?;
+        let resp = self.http.get(format!("{}/api/v0/models", self.base)).send().await.map_err(crate::request_error)?;
         if !resp.status().is_success() {
             return Err(format!("/api/v0/models: HTTP {}", resp.status()));
         }

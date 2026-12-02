@@ -98,6 +98,8 @@ pub struct GgufHeader {
 struct Cursor<'a> {
     buf: &'a [u8],
     pos: usize,
+    /// Arrays bis zu dieser Länge werden mit Werten behalten.
+    keep_max: u64,
 }
 
 impl<'a> Cursor<'a> {
@@ -172,7 +174,7 @@ impl<'a> Cursor<'a> {
         if elem == 9 {
             return Err(GgufError::Corrupt("verschachtelte Arrays werden nicht unterstützt".into()));
         }
-        let keep = len <= KEEP_ARRAY_MAX;
+        let keep = len <= self.keep_max;
         let mut numbers = Vec::new();
         let mut strings = Vec::new();
         for _ in 0..len {
@@ -218,7 +220,17 @@ fn scalar_size(ty: u32) -> Option<usize> {
 
 /// Liest den GGUF-Kopf aus `buf`. Bei zu kurzem Puffer: [`GgufError::NeedMore`].
 pub fn parse_header(buf: &[u8]) -> Result<GgufHeader, GgufError> {
-    let mut c = Cursor { buf, pos: 0 };
+    parse(buf, KEEP_ARRAY_MAX)
+}
+
+/// Wie [`parse_header`], behält aber alle Arrays vollständig (Vokabular,
+/// Merges, Scores). Für die Inferenz-Engine, die die ganze Datei geöffnet hat.
+pub fn parse_header_full(buf: &[u8]) -> Result<GgufHeader, GgufError> {
+    parse(buf, u64::MAX)
+}
+
+fn parse(buf: &[u8], keep_max: u64) -> Result<GgufHeader, GgufError> {
+    let mut c = Cursor { buf, pos: 0, keep_max };
     if c.take(4)? != MAGIC {
         return Err(GgufError::NotGguf);
     }

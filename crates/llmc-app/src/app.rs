@@ -171,10 +171,10 @@ impl App {
             }
             ui.add_space(12.0);
             if let Some(list) = self.core.health.lock().ready() {
-                for b in list {
-                    let tone = if b.reachable { craft::theme::variant::Tone::Good } else { craft::theme::variant::Tone::Neutral };
+                // Nur was läuft; die fremden Backends sind optional.
+                for b in list.iter().filter(|b| b.reachable) {
                     let tip = b.message.clone().unwrap_or_default();
-                    Badge::new(b.backend).variant(crate::app::soft(tone)).tooltip(tip).show(ui);
+                    Badge::new(b.backend).variant(crate::app::soft(craft::theme::variant::Tone::Good)).tooltip(tip).show(ui);
                 }
             }
         });
@@ -215,7 +215,7 @@ impl ShellApp for App {
     }
 
     fn close_requested(&mut self) -> CloseDecision {
-        // Gestartete llama-server-Prozesse beenden.
+        // Geladene Modelle freigeben, gestartete llama-server-Prozesse beenden.
         let engine = self.core.engine.clone();
         self.core.rt.block_on(async move { engine.shutdown().await });
         CloseDecision::Close

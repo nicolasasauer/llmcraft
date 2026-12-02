@@ -31,7 +31,7 @@ pub struct RunArgs {
     pub max_tokens: Option<u32>,
     #[arg(long)]
     pub seed: Option<u64>,
-    /// Kontextlänge in Tokens (llamacpp: Vorgabe 8192)
+    /// Kontextlänge in Tokens (Vorgabe 8192)
     #[arg(long)]
     pub ctx: Option<u32>,
     /// GPU-Anteil: auto, max, off

@@ -13,7 +13,7 @@ use std::path::PathBuf;
 
 #[derive(Args)]
 pub struct TargetArgs {
-    /// GGUF-Datei, lokales Modell (z. B. llamacpp/name) oder Hugging-Face-Repo (besitzer/name)
+    /// GGUF-Datei, lokales Modell (z. B. llmcraft/name) oder Hugging-Face-Repo (besitzer/name)
     pub target: String,
     /// Bei einem Repo: Quantisierung wählen (Vorgabe: Q4_K_M)
     #[arg(long, conflicts_with = "file")]
@@ -62,7 +62,7 @@ impl Resolved {
     }
 }
 
-const BACKENDS: [&str; 3] = ["llamacpp/", "ollama/", "lmstudio/"];
+const BACKENDS: [&str; 4] = ["llmcraft/", "llamacpp/", "ollama/", "lmstudio/"];
 
 /// Siehe [`llmc_hub::pick_variant`].
 pub fn pick_variant(variants: &[Variant], quant: Option<&str>, file: Option<&str>) -> Result<Variant> {

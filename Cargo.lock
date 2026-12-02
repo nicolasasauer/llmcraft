@@ -4015,6 +4015,7 @@ dependencies = [
  "futures-util",
  "llmc-core",
  "llmc-gguf",
+ "llmc-infer",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -4052,6 +4053,15 @@ dependencies = [
  "llmc-core",
  "serde",
  "windows",
+]
+
+[[package]]
+name = "llmc-infer"
+version = "0.1.0"
+dependencies = [
+ "llmc-gguf",
+ "memmap2",
+ "rayon",
 ]
 
 [[package]]

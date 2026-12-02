@@ -14,6 +14,7 @@ llmc-gguf = { path = "crates/llmc-gguf" }
 llmc-hw = { path = "crates/llmc-hw" }
 llmc-hub = { path = "crates/llmc-hub" }
 llmc-engine = { path = "crates/llmc-engine" }
+llmc-infer = { path = "crates/llmc-infer" }
 
 anyhow = "1"
 thiserror = "2"
@@ -31,6 +32,10 @@ indicatif = "0.17"
 [profile.release]
 lto = "thin"
 strip = true
+
+# Die Inferenz-Engine ist auch im Debug-Build nur mit Optimierung benutzbar.
+[profile.dev.package.llmc-infer]
+opt-level = 3
 
 # Die Craft-Suite nutzt einen eigenen Stand von egui und winit; craft-libs verlangt
 # dieselben Überschreibungen im Workspace der App (wie bei DeckCraft).

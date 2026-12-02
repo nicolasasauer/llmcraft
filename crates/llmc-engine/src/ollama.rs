@@ -22,7 +22,7 @@ impl Ollama {
     }
 
     async fn get_json(&self, path: &str) -> Result<Value, String> {
-        let resp = self.http.get(format!("{}{path}", self.base)).send().await.map_err(|e| e.to_string())?;
+        let resp = self.http.get(format!("{}{path}", self.base)).send().await.map_err(crate::request_error)?;
         if !resp.status().is_success() {
             return Err(format!("{path}: HTTP {}", resp.status()));
         }

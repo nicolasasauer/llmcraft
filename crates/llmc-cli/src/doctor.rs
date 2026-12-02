@@ -54,6 +54,9 @@ pub async fn run(json: bool) -> Result<i32> {
         let msg = b.message.as_deref().map(|m| format!(" – {m}")).unwrap_or_default();
         if b.reachable {
             ui::ok(&format!("{}{version}{msg}", b.backend));
+        } else if b.backend != llmc_engine::NATIVE {
+            // Fremde Backends sind optional: nur als Hinweis, nicht als Warnung.
+            ui::hint(&format!("{} (optional) nicht verfügbar{msg}", b.backend));
         } else {
             ui::warn(&format!("{} nicht verfügbar{msg}", b.backend));
             if let Some(h) = &b.hint {

@@ -209,6 +209,10 @@ impl Workbench {
             ui.add_space(8.0);
             Notice::new(Tone::Warn, "LM Studio übernimmt Kontext und GPU nur beim Laden; die Anfrage wird abgelehnt.").show(ui);
         }
+        if self.model.starts_with("llmcraft/") && self.gpu == GpuMode::Max {
+            ui.add_space(8.0);
+            Notice::new(Tone::Info, "Die eigene Engine rechnet derzeit auf der CPU.").show(ui);
+        }
     }
 
     fn collect_finished_turn(&mut self) {

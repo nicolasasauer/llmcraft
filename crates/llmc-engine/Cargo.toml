@@ -1,6 +1,6 @@
 [package]
 name = "llmc-engine"
-description = "Inferenz-Backends hinter einer gemeinsamen Schnittstelle (llama.cpp, Ollama, LM Studio)"
+description = "Inferenz-Backends hinter einer gemeinsamen Schnittstelle (eigene Engine; optional llama.cpp, Ollama, LM Studio)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,7 @@ repository.workspace = true
 [dependencies]
 llmc-core.workspace = true
 llmc-gguf.workspace = true
+llmc-infer.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 reqwest.workspace = true

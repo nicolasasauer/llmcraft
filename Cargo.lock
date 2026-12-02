@@ -4077,6 +4077,7 @@ version = "0.1.0"
 dependencies = [
  "llmc-core",
  "serde",
+ "serde_json",
  "windows",
 ]
 

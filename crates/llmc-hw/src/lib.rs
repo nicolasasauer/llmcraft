@@ -1,17 +1,19 @@
 //! Hardware erkennen und abschätzen, ob ein Modell hineinpasst.
 
 mod fit;
+mod monitor;
 #[cfg(not(windows))]
 mod unix;
 #[cfg(windows)]
 mod win;
 
 pub use fit::*;
+pub use monitor::*;
 
 use llmc_core::Fact;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Gpu {
     pub name: String,
     /// `amd`, `nvidia`, `intel` oder `unknown`.
@@ -38,7 +40,7 @@ impl Gpu {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GpuReport {
     pub gpus: Vec<Gpu>,
     /// Gründe, falls keine oder nicht alle Quellen funktioniert haben.
@@ -53,7 +55,7 @@ impl GpuReport {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Memory {
     pub total_bytes: Fact<u64>,
     pub available_bytes: Fact<u64>,

@@ -22,7 +22,7 @@ Der erste Build dauert länger, weil die Desktop-App das Craft-Framework aus
 `llmcraft` ist auf dem Craft-Framework gebaut wie DeckCraft und die übrigen Crafts (egui, `ShellApp`, `AppShell`):
 
 - **Bibliothek:** Modelle aller Backends, Suche auf Hugging Face, Dateien eines Repos mit Hardware-Ampel je Quantisierung und Kontextlänge, Download mit Fortschritt.
-- **Chat:** Verlauf, Phasen des Sendevorgangs, Denkschritte (live, danach eingeklappt), Messwerte; rechts Einstellungen für System-Prompt, Temperatur, Kontext, GPU und Denkschritte.
+- **Chat:** links die gespeicherten Chats (öffnen, neu, löschen), in der Mitte Verlauf, Phasen des Sendevorgangs, Denkschritte (live, danach eingeklappt), Messwerte; rechts Einstellungen für System-Prompt, Temperatur, Kontext, GPU und Denkschritte. Unterbrochene, abgebrochene oder gescheiterte Antworten zeigen ihren halben Text mit Grund und einem Knopf „Neu generieren“.
 - **System:** Backends, GPUs, Arbeitsspeicher und Ordner, wie `doctor`.
 - **Statusleiste:** VRAM der Inferenz-GPU, Warnung, wenn der Treiber Grafikspeicher in den System-RAM auslagert, und der Zustand der Backends.
 
@@ -52,6 +52,8 @@ llmcraft-cli install-shortcut
 | `fit <ziel> [--ctx N] [--kv f16\|q8_0\|q4_0]` | passt das Modell in den Grafikspeicher? |
 | `pull <besitzer/repo> [--quant Q4_K_M]` | herunterladen, fortsetzbar, mit SHA-256-Prüfung |
 | `run <modell> [-p "Frage"]` | chatten; ohne `-p` interaktiv |
+| `run [<modell>] --chat <nr\|neu>` | in einen gespeicherten Chat schreiben bzw. ihn fortsetzen; ohne Modell gilt das des Chats |
+| `chats [list\|show <nr>\|delete <nr>]` | gespeicherte Chats auflisten, zeigen, löschen |
 | `serve [--port 11500]` | OpenAI-kompatibler API-Server für andere Crafts und Werkzeuge |
 | `monitor [--record datei.jsonl]` | Auslastung von CPU, RAM und GPU laufend, dazu die Prozesse, die am meisten brauchen (Inferenz-Dienste immer); `--record` hängt jede Messung als JSON-Zeile an |
 | `ui` | startet die Desktop-App |
@@ -60,6 +62,24 @@ llmcraft-cli install-shortcut
 `<ziel>` ist eine GGUF-Datei, ein lokales Modell (`llmcraft/name`) oder ein Hugging-Face-Repo. Jeder Befehl antwortet mit `--json` maschinenlesbar, `run --json` gibt ein Ereignis pro Zeile aus.
 
 Bei `run` geht die Antwort nach stdout. Phasen, Denkschritte und Messwerte gehen nach stderr, damit sich die Antwort sauber weiterleiten lässt.
+
+## Gespeicherte Chats
+
+Die Desktop-App speichert jeden Chat, die CLI mit `run --chat`. Alles liegt in einer SQLite-Datei im Datenverzeichnis: `<LLMCRAFT_HOME>/chats.sqlite3`, ohne `LLMCRAFT_HOME` also z. B. `%LOCALAPPDATA%\llmcraft\chats.sqlite3` oder `~/.local/share/llmcraft/chats.sqlite3`. Die Datenbank ist die Wahrheit:
+
+- Die Frage wird gespeichert, **bevor** die Anfrage rausgeht.
+- Die Antwort wird während des Streams fortgeschrieben, höchstens alle 300 ms. Text und Denkschritte liegen getrennt, die Messwerte kommen am Ende dazu. Denkschritte gehen nie in den nächsten Prompt, Fragen mit gescheiterter Antwort auch nicht.
+- Ein Fehler wird mit Grund gespeichert, ein Abbruch (Stopp, Strg+C) als `cancelled` mit dem Text bis dahin.
+- Beim Start markieren App und CLI hängengebliebene Antworten als `interrupted`; der halbe Text bleibt. Als hängengeblieben gilt eine laufende Antwort, die seit 30 s nicht fortgeschrieben wurde. Eine laufende Antwort schreibt mindestens bei jedem Herzschlag (alle 10 s Stille), so stören sich App und CLI nicht gegenseitig.
+
+Jede Nachricht kennt ihre Vorgängerin (`parent_id`); der Verlauf ist der Pfad von der jüngsten Nachricht zurück. Verzweigte Verläufe lassen sich so später ohne neues Schema ergänzen. „Neu generieren“ ersetzt derzeit die gescheiterte Antwort.
+
+```powershell
+llmcraft-cli run llmcraft/qwen2.5-0.5b --chat neu -p "Wie hoch ist die Zugspitze?"
+llmcraft-cli chats
+llmcraft-cli run --chat 1 -p "Und der Watzmann?"
+llmcraft-cli chats show 1
+```
 
 ## Eigene Inferenz-Engine
 
@@ -155,6 +175,7 @@ Hinweis für Windows: Ein geladenes Modell ist als Datei gesperrt und lässt sic
 | `llmc-hub` | Hugging Face: Suche, Dateiliste, Kopf per Range, fortsetzbarer Download |
 | `llmc-infer` | die eigene Inferenz-Engine: GGUF laden, Tokenizer, Chat-Vorlagen, Transformer, Sampling |
 | `llmc-engine` | Backends `llmcraft` (eigene Engine), optional `llamacpp`, `ollama`, `lmstudio` hinter einem Trait, Herzschlag bei Stille |
+| `llmc-store` | gespeicherte Chats in SQLite: Frage vor dem Senden, Antwort laufend fortgeschrieben, Unterbrochenes erkannt |
 | `llmc-commands` | Befehlsregister: jede Aktion ist ein Befehl (typisiert und als JSON) |
 | `llmc-mcp` | `llmcraft-mcp`, MCP-Server über stdio |
 | `llmc-cli` | `llmcraft-cli` |

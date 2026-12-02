@@ -1,9 +1,9 @@
 //! Adapter für einen laufenden LM-Studio-Server (REST-API v0).
 
-use crate::sse::{base_metrics, pump_openai};
+use crate::sse::{base_metrics, openai_messages, openai_tools, pump_openai};
 use crate::{http, Backend, BackendHealth, ModelEntry, ModelState};
 use async_trait::async_trait;
-use llmc_core::{ChatRequest, Event, Fact, GpuMode, Phase, Role, Sampling};
+use llmc_core::{ChatRequest, Event, Fact, GpuMode, Phase, Sampling};
 use serde_json::{json, Value};
 use std::time::Instant;
 use tokio::sync::mpsc;
@@ -116,19 +116,10 @@ impl Backend for LmStudio {
             .and_then(|l| l.into_iter().find(|m| m["id"].as_str() == Some(&req.model)))
             .is_some_and(|m| m["state"].as_str() == Some("loaded"));
 
-        let messages: Vec<Value> = req
-            .messages
-            .iter()
-            .map(|m| {
-                let role = match m.role {
-                    Role::System => "system",
-                    Role::User => "user",
-                    Role::Assistant => "assistant",
-                };
-                json!({"role": role, "content": m.content})
-            })
-            .collect();
-        let mut body = json!({"model": req.model, "messages": messages, "stream": true});
+        let mut body = json!({"model": req.model, "messages": openai_messages(&req.messages), "stream": true});
+        if !req.tools.is_empty() {
+            body["tools"] = openai_tools(&req.tools);
+        }
         match sampling_fields(&req.sampling) {
             Ok(m) => body.as_object_mut().expect("Objekt").extend(m),
             Err(message) => {

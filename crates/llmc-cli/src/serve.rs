@@ -312,6 +312,8 @@ fn parse_chat(body: &[u8], ctx: Option<u32>) -> Result<(String, ChatRequest, boo
         sampling: Sampling { max_tokens, ..sampling },
         load: LoadOptions { context_length: ctx, ..Default::default() },
         think,
+        // `tools` wird oben noch mit 400 abgelehnt (Schritt 2 in KONZEPT 7.7).
+        tools: Vec::new(),
     };
     req.sampling.validate()?;
     Ok((model, req, stream, include_usage))
@@ -422,7 +424,8 @@ async fn chat(s: &mut TcpStream, state: &State, body: &[u8]) -> Result<()> {
                     sse(s, &error(message, "server_error")).await?;
                     break;
                 }
-                Event::Status { .. } => None,
+                // Ohne Tools in der Anfrage ruft kein Backend welche auf.
+                Event::Status { .. } | Event::ToolCall { .. } | Event::ToolResult { .. } | Event::ApprovalNeeded { .. } => None,
             };
             if let Some(mut delta) = out {
                 if !sent_role {

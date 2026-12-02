@@ -1,9 +1,9 @@
 //! Adapter für einen laufenden Ollama-Server.
 
-use crate::sse::Lines;
+use crate::sse::{role_name, Lines};
 use crate::{http, Backend, BackendHealth, ModelEntry, ModelState};
 use async_trait::async_trait;
-use llmc_core::{ChatRequest, Event, Fact, GpuMode, Metrics, Phase, Role, Sampling};
+use llmc_core::{tool_name_for, ChatMessage, ChatRequest, Event, Fact, GpuMode, Metrics, Phase, Sampling, ToolCall, ToolDef};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::time::Instant;
@@ -161,21 +161,20 @@ impl Backend for Ollama {
                 options.insert("num_gpu".into(), json!(0));
             }
         }
-        let messages: Vec<Value> = req
-            .messages
-            .iter()
-            .map(|m| {
-                let role = match m.role {
-                    Role::System => "system",
-                    Role::User => "user",
-                    Role::Assistant => "assistant",
-                };
-                json!({"role": role, "content": m.content})
-            })
-            .collect();
+        let messages = match ollama_messages(&req.messages) {
+            Ok(m) => m,
+            Err(e) => {
+                let _ = tx.send(Event::Error { message: e }).await;
+                return;
+            }
+        };
         let mut body = json!({"model": req.model, "messages": messages, "stream": true, "options": options});
         if let Some(t) = think {
             body["think"] = json!(t);
+        }
+        // Kann das Modell keine Tools, lehnt Ollama mit Grund ab; der kommt als Fehler durch.
+        if !req.tools.is_empty() {
+            body["tools"] = req.tools.iter().map(ToolDef::to_openai).collect();
         }
 
         if !was_loaded {
@@ -205,6 +204,7 @@ impl Backend for Ollama {
 
         let mut lines = Lines::new(resp);
         let mut first: Option<Instant> = None;
+        let mut n_calls = 0usize;
         loop {
             let line = match lines.next().await {
                 Ok(Some(l)) => l,
@@ -244,12 +244,66 @@ impl Backend for Ollama {
                     }
                 }
             }
+            // Ollama liefert jeden Aufruf vollständig in einer Zeile, Argumente als Objekt.
+            for c in v["message"]["tool_calls"].as_array().into_iter().flatten() {
+                let f = &c["function"];
+                let Some(name) = f["name"].as_str() else { continue };
+                if first.is_none() {
+                    first = Some(Instant::now());
+                    let _ = tx.send(Event::status(Phase::Generating)).await;
+                }
+                let id = c["id"].as_str().map(str::to_owned).unwrap_or_else(|| format!("call_{n_calls}"));
+                n_calls += 1;
+                let arguments = match &f["arguments"] {
+                    Value::String(s) => s.clone(),
+                    Value::Null => "{}".into(),
+                    a => a.to_string(),
+                };
+                let call = ToolCall { id, name: name.to_string(), arguments };
+                if tx.send(Event::ToolCall { call }).await.is_err() {
+                    return;
+                }
+            }
             if v["done"].as_bool() == Some(true) {
-                let _ = tx.send(Event::Done { metrics: metrics(&v, start, first) }).await;
+                let mut m = metrics(&v, start, first);
+                if n_calls > 0 {
+                    // Ollama meldet auch dann `stop`; einheitlich wie in der OpenAI-API.
+                    m.stop_reason = Fact::known("tool_calls".into());
+                }
+                let _ = tx.send(Event::Done { metrics: m }).await;
                 return;
             }
         }
     }
+}
+
+/// Verlauf im Format von Ollama: Argumente als Objekt, Ergebnisse mit
+/// `tool_name` (Ollama kennt keine Aufruf-Kennungen im Verlauf).
+fn ollama_messages(messages: &[ChatMessage]) -> Result<Vec<Value>, String> {
+    messages
+        .iter()
+        .map(|m| {
+            let mut v = json!({"role": role_name(m.role), "content": m.content});
+            if !m.tool_calls.is_empty() {
+                let calls = m
+                    .tool_calls
+                    .iter()
+                    .map(|c| {
+                        let args: Value = serde_json::from_str(&c.arguments)
+                            .map_err(|e| format!("Argumente des Aufrufs {} ({}) sind kein gültiges JSON: {e}", c.id, c.name))?;
+                        Ok(json!({"function": {"name": c.name, "arguments": args}}))
+                    })
+                    .collect::<Result<Vec<Value>, String>>()?;
+                v["tool_calls"] = Value::Array(calls);
+            }
+            if let Some(id) = &m.tool_call_id {
+                if let Some(name) = tool_name_for(messages, id) {
+                    v["tool_name"] = json!(name);
+                }
+            }
+            Ok(v)
+        })
+        .collect()
 }
 
 fn metrics(v: &Value, start: Instant, first: Option<Instant>) -> Metrics {
@@ -275,7 +329,20 @@ fn metrics(v: &Value, start: Instant, first: Option<Instant>) -> Metrics {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_host;
+    use super::{normalize_host, ollama_messages};
+    use llmc_core::{ChatMessage, ToolCall};
+
+    #[test]
+    fn history_with_tools() {
+        let call = ToolCall { id: "c1".into(), name: "wetter".into(), arguments: r#"{"ort":"Bonn"}"#.into() };
+        let m = ollama_messages(&[ChatMessage::assistant_calls("", vec![call]), ChatMessage::tool_result("c1", "12 Grad")]).unwrap();
+        assert_eq!(m[0]["tool_calls"][0]["function"]["arguments"]["ort"], "Bonn");
+        assert_eq!(m[1]["tool_name"], "wetter");
+        assert_eq!(m[1]["role"], "tool");
+        // Ungültige Argumente werden nicht still repariert.
+        let bad = ToolCall { id: "c2".into(), name: "f".into(), arguments: "{kaputt".into() };
+        assert!(ollama_messages(&[ChatMessage::assistant_calls("", vec![bad])]).is_err());
+    }
 
     #[test]
     fn host_normalization() {

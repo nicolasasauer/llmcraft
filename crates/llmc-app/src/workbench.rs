@@ -330,6 +330,7 @@ impl Workbench {
                 Think::On => Some(true),
                 Think::Off => Some(false),
             },
+            tools: Vec::new(),
         };
 
         let turn: Shared<Turn> = Shared::default();
@@ -352,6 +353,8 @@ impl Workbench {
                         t.error = Some(message);
                         t.done = true;
                     }
+                    // Die Werkbank schickt (noch) keine Tools mit.
+                    Event::ToolCall { .. } | Event::ToolResult { .. } | Event::ApprovalNeeded { .. } => {}
                 }
                 drop(t);
                 ctx.request_repaint();
@@ -374,6 +377,7 @@ fn message(ui: &mut Ui, role: Role, text: &str, reasoning: &str, metrics: Option
         Role::User => "Du",
         Role::Assistant => "Modell",
         Role::System => "System",
+        Role::Tool => "Tool",
     };
     Text::new(who).role(craft::theme::TypeRole::SectionCaption).show(ui);
     if !reasoning.is_empty() {

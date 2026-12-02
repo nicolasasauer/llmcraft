@@ -14,6 +14,7 @@ pub mod sampler;
 pub mod session;
 pub mod template;
 pub mod tokenizer;
+pub mod tools;
 mod unicode_tables;
 
 pub use model::{Config, KvCache, Model, SUPPORTED_ARCHS};
@@ -21,6 +22,7 @@ pub use sampler::{Sampler, SamplerConfig};
 pub use session::{GenEvent, GenerateParams, Session, Stats, StopReason};
 pub use template::{ChatTemplate, Family, Msg, Role};
 pub use tokenizer::{Segment, Tokenizer};
+pub use tools::{CallMsg, Tool, ToolFormat};
 
 pub use quant::{kernel, Kernel};
 

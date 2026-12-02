@@ -101,6 +101,19 @@ fn entry_from_file(backend: &'static str, id: String, path: PathBuf) -> ModelEnt
         Some(_) => Fact::known_with_note(false, "laut Chat-Vorlage"),
         None => Fact::unsupported("keine Chat-Vorlage in der Datei"),
     };
+    // Tools: Die eigene Engine kann sie nur, wenn sie das Format der Vorlage
+    // kennt; llama-server rechnet jede Vorlage, die Tools vorsieht.
+    let tools = match (backend, template) {
+        (_, None) => Fact::unsupported("keine Chat-Vorlage in der Datei"),
+        ("llmcraft", Some(t)) => match llmc_infer::ChatTemplate::detect(Some(t), |_| false).tool_format {
+            Some(_) => Fact::known_with_note(true, "laut Chat-Vorlage"),
+            None if t.contains("tools") => {
+                Fact::known_with_note(false, "die Vorlage kennt Tools, die eigene Engine ihr Format aber noch nicht")
+            }
+            None => Fact::known_with_note(false, "laut Chat-Vorlage"),
+        },
+        (_, Some(t)) => Fact::known_with_note(t.contains("tools"), "laut Chat-Vorlage"),
+    };
     // Die eigene Engine sagt vorab, ob sie das Modell rechnen kann.
     let arch = match (backend, header.as_ref().map(llmc_infer::check_support)) {
         ("llmcraft", Some(Err(why))) => match arch.value.clone() {
@@ -120,7 +133,7 @@ fn entry_from_file(backend: &'static str, id: String, path: PathBuf) -> ModelEnt
         vram_bytes: Fact::unknown("nicht geladen"),
         context_length: ctx,
         thinking,
-        tools: Fact::unsupported("aus dem GGUF-Kopf nicht sicher ablesbar"),
+        tools,
         path: Some(path),
     }
 }

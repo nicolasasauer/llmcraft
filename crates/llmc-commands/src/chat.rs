@@ -102,6 +102,8 @@ pub async fn chat(ctx: &Ctx, args: ChatArgs) -> Result<ChatResult, CmdError> {
         sampling: Sampling { temperature: args.temperature, top_p: args.top_p, max_tokens: args.max_tokens, seed: args.seed, stop: Vec::new() },
         load: LoadOptions { context_length: args.context_length, gpu: args.gpu },
         think: args.think,
+        // Tools über chat.send kommen mit der Agent-Schleife (llmc-agent).
+        tools: Vec::new(),
     };
     let stream = ctx.engine.chat(&model, req);
     tokio::pin!(stream);
@@ -129,7 +131,8 @@ pub async fn chat(ctx: &Ctx, args: ChatArgs) -> Result<ChatResult, CmdError> {
                 })
             }
             Event::Error { message } => return Err(CmdError::failed(message)),
-            Event::Status { .. } | Event::Heartbeat => {}
+            // Ohne Tools in der Anfrage ruft kein Backend welche auf.
+            Event::Status { .. } | Event::Heartbeat | Event::ToolCall { .. } | Event::ToolResult { .. } | Event::ApprovalNeeded { .. } => {}
         }
     }
 }

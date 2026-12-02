@@ -140,12 +140,12 @@ fn session_reuses_the_cache() {
     let mut s = Session::load(&file.0, 4096).unwrap();
     assert_eq!(s.context(), common::CTX as usize, "Kontext wird auf die Trainingslänge begrenzt");
 
-    let first = [Msg { role: Role::User, content: "abc" }];
+    let first = [Msg::new(Role::User, "abc")];
     let (a1, st1) = answer(&mut s, &first, &greedy(6));
     assert_eq!(st1.reused_tokens, 0);
     assert_eq!((st1.completion_tokens, st1.stop), (6, StopReason::Length));
 
-    let second = [first[0].clone_msg(), Msg { role: Role::Assistant, content: &a1 }, Msg { role: Role::User, content: "xyz" }];
+    let second = [first[0].clone_msg(), Msg::new(Role::Assistant, &a1), Msg::new(Role::User, "xyz")];
     let (a2, st2) = answer(&mut s, &second, &greedy(6));
     assert!(st2.reused_tokens >= st1.prompt_tokens, "Präfix wiederverwendet: {} von {}", st2.reused_tokens, st2.prompt_tokens);
 
@@ -162,7 +162,7 @@ fn prompt_can_be_cancelled() {
     let file = TempFile::new("model.gguf", &tiny_model("llama", Faults::default()));
     let mut s = Session::load(&file.0, 128).unwrap();
     let long = "abcdefghij".repeat(9);
-    let msgs = [Msg { role: Role::User, content: &long }];
+    let msgs = [Msg::new(Role::User, &long)];
     let mut seen = 0;
     let stats = s
         .chat(&msgs, &greedy(4), |ev| {
@@ -182,10 +182,10 @@ fn context_limits_are_reported() {
     let file = TempFile::new("model.gguf", &tiny_model("llama", Faults { ctx: Some(32), ..Default::default() }));
     let mut s = Session::load(&file.0, 32).unwrap();
     let long = "abcdefghij".repeat(5);
-    let err = s.chat(&[Msg { role: Role::User, content: &long }], &greedy(4), |_| true).unwrap_err();
+    let err = s.chat(&[Msg::new(Role::User, &long)], &greedy(4), |_| true).unwrap_err();
     assert!(err.contains("Kontext"), "{err}");
     // Ein kurzer Prompt füllt den Kontext bis zum Rand und endet dann sauber.
-    let (_, st) = answer(&mut s, &[Msg { role: Role::User, content: "ab" }], &greedy(1000));
+    let (_, st) = answer(&mut s, &[Msg::new(Role::User, "ab")], &greedy(1000));
     assert!(matches!(st.stop, StopReason::ContextFull | StopReason::Stop), "{:?}", st.stop);
     assert!(st.prompt_tokens + st.completion_tokens <= 32);
 }
@@ -196,6 +196,6 @@ trait CloneMsg<'a> {
 
 impl<'a> CloneMsg<'a> for Msg<'a> {
     fn clone_msg(&self) -> Msg<'a> {
-        Msg { role: self.role, content: self.content }
+        Msg::new(self.role, self.content)
     }
 }

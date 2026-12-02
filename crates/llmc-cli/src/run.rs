@@ -150,6 +150,7 @@ async fn turn(
         } else {
             None
         },
+        tools: Vec::new(),
     };
 
     let stream = engine.chat(model, req);
@@ -215,6 +216,13 @@ async fn turn(
                 }
                 answer.push_str(&text);
             }
+            Event::ToolCall { call } => {
+                started = true;
+                if !json {
+                    eprintln!("{}", ui::dim(&format!("[Tool] {}({})", call.name, call.arguments)));
+                }
+            }
+            Event::ToolResult { .. } | Event::ApprovalNeeded { .. } => {}
             Event::Done { metrics } => {
                 if !json {
                     if !answer.ends_with('\n') {

@@ -8,6 +8,7 @@ repository.workspace = true
 
 [dependencies]
 llmc-gguf.workspace = true
+serde_json.workspace = true
 memmap2 = "0.9"
 rayon = "1.10"
 num_cpus = "1.16"

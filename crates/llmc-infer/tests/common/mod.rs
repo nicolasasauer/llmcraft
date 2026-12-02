@@ -140,6 +140,12 @@ pub struct Faults {
     pub stray_bias: bool,
     /// Kontextlänge laut Metadaten.
     pub ctx: Option<u32>,
+    /// Embedding-Modell: `{arch}.pooling_type` (wie in llama.cpp).
+    pub pooling: Option<u32>,
+    /// `{arch}.attention.causal`.
+    pub causal: Option<bool>,
+    /// `tokenizer.ggml.add_eos_token`.
+    pub add_eos: bool,
 }
 
 pub fn tiny_model(variant: &str, faults: Faults) -> Vec<u8> {
@@ -165,6 +171,15 @@ pub fn tiny_model(variant: &str, faults: Faults) -> Vec<u8> {
     if variant == "gemma2" {
         g.f32(&k("attn_logit_softcapping"), 50.0);
         g.f32(&k("final_logit_softcapping"), 30.0);
+    }
+    if let Some(p) = faults.pooling {
+        g.u32(&k("pooling_type"), p);
+    }
+    if let Some(c) = faults.causal {
+        g.bool(&k("attention.causal"), c);
+    }
+    if faults.add_eos {
+        g.bool("tokenizer.ggml.add_eos_token", true);
     }
     if matches!(variant, "gemma2" | "gemma3" | "phi3-swa") {
         g.u32(&k("attention.sliding_window"), WINDOW);

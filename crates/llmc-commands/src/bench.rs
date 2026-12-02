@@ -452,6 +452,7 @@ mod tests {
             keep_alive_remaining_s: Fact::unknown("-"),
             thinking: Fact::unknown("-"),
             tools: Fact::unknown("-"),
+            embedding: Fact::unknown("-"),
             path: None,
         }
     }

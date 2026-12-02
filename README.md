@@ -84,6 +84,7 @@ Die Crate `llmc-infer` ist in reinem Rust geschrieben und läuft im selben Proze
 - **Tool-Aufrufe:** Tool-Definitionen kommen im Wortlaut der Modellvorlage ins Prompt, Aufrufe werden aus der Ausgabe gelesen und als eigenes Ereignis (`tool_call`) gemeldet. Unterstützt sind JSON in `<tool_call>` (Qwen 2.5/3 und andere ChatML-Modelle) und Llama 3.1 und neuer. Andere Vorlagen, auch das XML-Format von Qwen 3.5 und Qwen3-Coder, lehnen Tools mit Grund ab. Schemas und Tool-Ergebnisse gehen als Text ins Prompt und können keine Steuertokens einschleusen. Was sich nicht als Aufruf lesen lässt, bleibt Antworttext. Die Adapter `llamacpp`, `ollama` und `lmstudio` reichen Tools und Aufrufe im Format ihres Servers durch.
 - **Sampling:** Temperatur, top-k, top-p, min-p, Wiederholungsstrafe, Seed, Stopptexte.
 - **KV-Cache-Wiederverwendung:** Bei Folgefragen wird nur der neue Teil des Verlaufs gerechnet.
+- **Embeddings:** für Decoder-Embedding-Modelle der unterstützten Architekturen (z. B. Qwen3-Embedding). Wie llama.cpp: Zustände nach der letzten Normierung, zusammengefasst nach `pooling_type` aus der Datei (`mean`, `cls`, `last`), dann L2-normiert; BOS und EOS kommen dazu, wenn das Modell sie will. Chat-Modelle (ohne `pooling_type`), Reranker und Modelle mit bidirektionaler Aufmerksamkeit werden mit Grund abgelehnt, ebenso Encoder wie BERT oder nomic-bert: die gehen über LM Studio, Ollama oder `llama-server`.
 - **Abbrechen:** Hört niemand mehr zu (Client getrennt, App geschlossen), endet die Rechnung, auch schon während des Prompts.
 - **Rechnen:** auf der CPU, parallel über die physischen Kerne (auf Apple Silicon die Leistungskerne), mit handgeschriebenen Kernen für AVX2 (x86-64) und NEON (ARM64). Ein SIMD-Kern wird nur genutzt, wenn er beim Start denselben Wert liefert wie der einfache Code; sonst rechnet die Engine portabel weiter. Gewichte bleiben quantisiert, die Aktivierungen werden blockweise auf int8 gebracht.
 
@@ -106,7 +107,7 @@ Noch nicht dabei: Rechnen auf der GPU. Bis dahin kann ein vorhandener `llama-ser
 | `batch` | mehrere Befehle nacheinander, Halt beim ersten Fehler |
 | `chat` | ein lokales Modell antworten lassen (Kurzform für `chat.send`) |
 
-Befehle bisher: `app.links`, `app.doctor`, `models.list`, `hub.search`, `chat.send`, `bench.run`, `models.load`, `models.unload`, `models.pin`, `models.unpin`. Sie liegen im Crate `llmc-commands` und lassen sich auch direkt aus Rust aufrufen (typisierte Funktionen wie `llmc_commands::chat`).
+Befehle bisher: `app.links`, `app.doctor`, `models.list`, `models.embed`, `hub.search`, `chat.send`, `bench.run`, `models.load`, `models.unload`, `models.pin`, `models.unpin`. Sie liegen im Crate `llmc-commands` und lassen sich auch direkt aus Rust aufrufen (typisierte Funktionen wie `llmc_commands::chat`).
 
 Einbinden, z. B. in Claude Code:
 
@@ -126,6 +127,8 @@ claude mcp add llmcraft -- C:\Pfad\zu\llmcraft-mcp.exe
 Modellnamen tragen das Backend als Präfix (`llmcraft/Qwen3-8B-Q4_K_M`, `ollama/qwen3:8b`). Ohne Präfix wird ein Name aufgelöst, solange er eindeutig ist. Ist dieselbe Datei über mehrere Backends erreichbar, gewinnt die eigene Engine. Alte Namen mit `llamacpp/` laufen ohne `llama-server` automatisch über die eigene Engine.
 
 **Sampling:** Temperatur, top-p, top-k, min-p, Wiederholungsstrafe (`repeat_penalty`) mit Fenster (`repeat_last_n`), Seed, Höchstzahl der Tokens und Stopptexte gelten für alle Backends: in der Werkbank (Inspector, „Sampling: eigene Werte“), bei `run` (`--top-k`, `--min-p`, `--repeat-penalty`, `--repeat-last-n` …), in `chat.send` und in `serve`. Nicht gesetzt heißt immer: Vorgabe des Backends. Werte außerhalb ihrer Grenzen werden abgelehnt (etwa top-p und min-p nur zwischen 0 und 1, Wiederholungsstrafe größer als 0 und höchstens 10). LM Studio kennt weder min-p noch das Fenster der Strafe; eine Anfrage damit wird mit Grund abgelehnt, statt die Werte still zu übergehen.
+
+Embedding-Modelle stehen mit `embedding: true` in der Liste (`models --json`, `models.list`), in der Tabelle als „Embedding“. Embeddings rechnen alle vier Backends: die eigene Engine für Decoder-Modelle (siehe oben), Ollama über `/api/embed` (zu lange Texte werden abgelehnt statt gekürzt), LM Studio über seinen Embeddings-Endpunkt und `llama-server` in einem eigenen, mit `--embeddings` gestarteten Prozess (nur für Dateien, die laut GGUF-Kopf Embedding-Modelle sind). Die Messwerte nennen Tokens, Zeiten, Pooling und ob die Vektoren normiert sind; was ein Backend nicht meldet, steht dort mit Grund.
 
 Die fremden Backends sind reine Umstiegshilfen. Laufen sie nicht, erscheint das nur als Hinweis und blockiert nichts.
 
@@ -154,7 +157,13 @@ llmcraft-cli serve                       # http://127.0.0.1:11500/v1
 llmcraft-cli serve --host 0.0.0.0 --token geheim   # im Heimnetz, nur mit Token
 ```
 
-OpenAI-kompatibel: `GET /v1/models`, `POST /v1/chat/completions` mit und ohne Streaming. Als Zusatzfeld nimmt `chat/completions` `keep_alive` an (Sekunden oder `30s`, `5m`, `2h`, wie bei Ollama). `/v1/models` nennt je Modell zusätzlich `state` (`loaded`/`not_loaded`), `context_length`, `pinned` und `keep_alive_remaining_s`. Denkschritte kommen getrennt als `reasoning_content`, `stream_options.include_usage` liefert die Tokenzahlen. `stop` wird unterstützt, dazu wie bei llama-server und vLLM die Zusatzfelder `top_k` (`-1` oder `0` = aus), `min_p`, `repeat_penalty` (oder `repetition_penalty`) und `repeat_last_n`. Nicht unterstützte Parameter, die das Ergebnis ändern würden (`n > 1`, `tools`, `logprobs`, `response_format` außer Text, Bilder, `frequency_penalty` und `presence_penalty` ungleich 0), werden mit `400` und Grund abgelehnt, ebenso Werte außerhalb ihrer Grenzen oder vom falschen Typ. Unbekannte Zusatzfelder werden toleriert.
+OpenAI-kompatibel: `GET /v1/models`, `POST /v1/chat/completions` mit und ohne Streaming, `POST /v1/embeddings`. Als Zusatzfeld nimmt `chat/completions` `keep_alive` an (Sekunden oder `30s`, `5m`, `2h`, wie bei Ollama). `/v1/models` nennt je Modell zusätzlich `state` (`loaded`/`not_loaded`), `context_length`, `pinned` und `keep_alive_remaining_s`. Denkschritte kommen getrennt als `reasoning_content`, `stream_options.include_usage` liefert die Tokenzahlen. `stop` wird unterstützt, dazu wie bei llama-server und vLLM die Zusatzfelder `top_k` (`-1` oder `0` = aus), `min_p`, `repeat_penalty` (oder `repetition_penalty`) und `repeat_last_n`. Nicht unterstützte Parameter, die das Ergebnis ändern würden (`n > 1`, `tools`, `logprobs`, `response_format` außer Text, Bilder, `frequency_penalty` und `presence_penalty` ungleich 0), werden mit `400` und Grund abgelehnt, ebenso Werte außerhalb ihrer Grenzen oder vom falschen Typ. Unbekannte Zusatzfelder werden toleriert.
+
+`/v1/embeddings` nimmt `input` als Text oder Liste von Texten und liefert die Vektoren als `float` oder mit `encoding_format: "base64"` (f32, Little Endian), dazu `usage.prompt_tokens`. Token-Listen als `input` und `dimensions` werden mit `400` abgelehnt, ebenso Modelle, die keine Embedding-Modelle sind.
+
+```powershell
+curl.exe http://127.0.0.1:11500/v1/embeddings -H "Content-Type: application/json" -d '{\"model\": \"lmstudio/text-embedding-nomic-embed-text-v1.5@q8_0\", \"input\": [\"Hallo Welt\"]}'
+```
 
 Auf localhost muss der `Host`-Kopf der Anfrage zu localhost passen; das schützt vor Webseiten, die den Browser per DNS-Rebinding auf den lokalen Server lenken. Trennt ein Client die Verbindung, endet die Rechnung.
 

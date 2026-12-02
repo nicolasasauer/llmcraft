@@ -1,7 +1,7 @@
 //! Adapter für einen laufenden Ollama-Server.
 
 use crate::sse::{role_name, Lines};
-use crate::{http, Backend, BackendHealth, LoadReport, ModelEntry, ModelState};
+use crate::{http, Backend, BackendHealth, EmbedError, EmbedMetrics, EmbedRequest, Embeddings, LoadReport, ModelEntry, ModelState};
 use async_trait::async_trait;
 use llmc_core::{
     tool_name_for, ChatMessage, ChatRequest, Event, Fact, GpuMode, LoadOptions, Metrics, Phase, Sampling, ToolCall, ToolDef,
@@ -144,6 +144,46 @@ fn normalize_host(raw: &str) -> String {
     }
 }
 
+/// Fehlertext aus einer Ollama-Antwort (`{"error": "…"}`), sonst der Rohtext.
+fn ollama_error(text: &str) -> String {
+    serde_json::from_str::<Value>(text)
+        .ok()
+        .and_then(|v| v["error"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| text.to_string())
+}
+
+/// Liest die Antwort von `/api/embed` (Zeiten in Nanosekunden).
+fn parse_embed(v: &Value, was_loaded: bool, start: Instant) -> Result<Embeddings, String> {
+    let vectors: Vec<Vec<f32>> = v["embeddings"]
+        .as_array()
+        .ok_or("Ollama: embeddings fehlt in der Antwort")?
+        .iter()
+        .map(|e| {
+            e.as_array()
+                .ok_or("Ollama: Vektor ist keine Liste")?
+                .iter()
+                .map(|x| x.as_f64().map(|f| f as f32).ok_or("Ollama: Vektor enthält keine Zahl"))
+                .collect::<Result<Vec<f32>, _>>()
+        })
+        .collect::<Result<_, _>>()?;
+    let ns = |k: &str| v[k].as_u64().map(|n| n as f64 / 1e6);
+    let mut m = EmbedMetrics::unknown("Ollama meldet das nicht");
+    m.total_ms = Fact::known(ns("total_duration").unwrap_or_else(|| crate::ms_since(start)));
+    m.load_ms = match ns("load_duration") {
+        Some(l) if was_loaded => Fact::known_with_note(l, "war schon geladen"),
+        Some(l) => Fact::known(l),
+        None => Fact::unsupported("Ollama meldet die Ladezeit nicht"),
+    };
+    m.prompt_tokens = Fact::from_option(v["prompt_eval_count"].as_u64(), "Ollama meldet die Tokenzahl nicht");
+    m.tokens_per_second = match (v["prompt_eval_count"].as_u64(), ns("total_duration"), ns("load_duration")) {
+        (Some(n), Some(t), Some(l)) if t > l => Fact::known_with_note(n as f64 / ((t - l) / 1000.0), "Gesamtzeit ohne Laden"),
+        _ => Fact::unsupported("Ollama meldet keine Rechenzeit"),
+    };
+    m.pooling = Fact::unsupported("Ollama nennt das Pooling nicht");
+    let dimensions = vectors.first().map(Vec::len).unwrap_or(0);
+    Ok(Embeddings { vectors, dimensions, metrics: m, notes: Vec::new() })
+}
+
 fn caps(m: &Value) -> Option<Vec<String>> {
     m["capabilities"].as_array().map(|a| a.iter().filter_map(|c| c.as_str().map(str::to_owned)).collect())
 }
@@ -210,11 +250,49 @@ impl Backend for Ollama {
                     keep_alive_remaining_s: residency_facts(ps).1,
                     thinking: cap("thinking"),
                     tools: cap("tools"),
+                    embedding: cap("embedding"),
                     path: None,
                     id: name,
                 })
             })
             .collect())
+    }
+
+    async fn embed(&self, req: EmbedRequest) -> Result<Embeddings, EmbedError> {
+        let start = Instant::now();
+        let was_loaded = self.loaded().await.unwrap_or_default().contains_key(&req.model);
+        let mut options = serde_json::Map::new();
+        if let Some(c) = req.load.context_length {
+            options.insert("num_ctx".into(), json!(c));
+        }
+        match req.load.gpu {
+            GpuMode::Auto => {}
+            GpuMode::Max => {
+                options.insert("num_gpu".into(), json!(999));
+            }
+            GpuMode::Off => {
+                options.insert("num_gpu".into(), json!(0));
+            }
+        }
+        // `truncate: false`: Ein zu langer Text wird abgelehnt statt still gekürzt.
+        let mut body = json!({"model": req.model, "input": req.input, "truncate": false, "options": options});
+        if let Some(k) = req.load.keep_alive {
+            body["keep_alive"] = json!(k);
+        }
+        let resp = self
+            .http
+            .post(format!("{}/api/embed", self.base))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| format!("Ollama nicht erreichbar: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(crate::http_embed_error(status, format!("Ollama: HTTP {status}: {}", ollama_error(&text))));
+        }
+        let v: Value = resp.json().await.map_err(|e| format!("Ollama: Antwort nicht lesbar: {e}"))?;
+        Ok(parse_embed(&v, was_loaded, start)?)
     }
 
     async fn load(&self, model: &str, opts: &LoadOptions, pin: bool) -> Result<LoadReport, String> {
@@ -448,8 +526,24 @@ fn metrics(v: &Value, start: Instant, first: Option<Instant>) -> Metrics {
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_host, ollama_messages, rfc3339_unix};
+    use super::{normalize_host, ollama_messages, parse_embed, rfc3339_unix};
     use llmc_core::{ChatMessage, ToolCall};
+    use serde_json::json;
+
+    #[test]
+    fn reads_embed_answers() {
+        let v = json!({"model": "m", "embeddings": [[0.6, 0.8], [1.0, 0.0]], "total_duration": 30_000_000u64,
+                       "load_duration": 10_000_000u64, "prompt_eval_count": 8});
+        let e = parse_embed(&v, false, std::time::Instant::now()).unwrap();
+        assert_eq!(e.vectors, vec![vec![0.6, 0.8], vec![1.0, 0.0]]);
+        assert_eq!(e.metrics.total_ms.get(), Some(&30.0));
+        assert_eq!(e.metrics.load_ms.get(), Some(&10.0));
+        assert_eq!(e.metrics.prompt_tokens.get(), Some(&8));
+        assert_eq!(e.metrics.tokens_per_second.get(), Some(&400.0));
+        assert!(parse_embed(&json!({"embeddings": [["x"]]}), true, std::time::Instant::now()).is_err());
+        assert!(parse_embed(&json!({}), true, std::time::Instant::now()).is_err());
+    }
+
 
     #[test]
     fn reads_expires_at() {

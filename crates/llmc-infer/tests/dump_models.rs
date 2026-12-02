@@ -13,6 +13,9 @@ fn dump_models() {
     for v in common::VARIANTS {
         std::fs::write(dir.join(format!("{v}.gguf")), common::tiny_model(v, Default::default())).unwrap();
     }
+    // Embedding-Modell wie Qwen3-Embedding: Last-Token-Pooling, EOS am Ende.
+    let embed = common::Faults { pooling: Some(3), add_eos: true, ..Default::default() };
+    std::fs::write(dir.join("qwen3-embed.gguf"), common::tiny_model("qwen3", embed)).unwrap();
     let toks: Vec<String> = common::golden_tokens(common::vocab().len()).iter().map(u32::to_string).collect();
     std::fs::write(dir.join("tokens.txt"), toks.join(" ")).unwrap();
 }

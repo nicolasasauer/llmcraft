@@ -5,6 +5,7 @@
 //! Antwort. Keine fremden Programme, kein C++, kein Server-Prozess: alles in
 //! reinem Rust im selben Prozess wie die App.
 
+pub mod embed;
 mod f16;
 pub mod gguf;
 pub mod model;
@@ -17,6 +18,7 @@ pub mod tokenizer;
 pub mod tools;
 mod unicode_tables;
 
+pub use embed::{Embedding, Pooling};
 pub use model::{Config, KvCache, Model, SUPPORTED_ARCHS};
 pub use sampler::{Sampler, SamplerConfig};
 pub use session::{GenEvent, GenerateParams, Session, Stats, StopReason};
@@ -78,6 +80,9 @@ fn performance_cores() -> Option<usize> {
 /// Prüft Architektur, Tokenizer und Tensortypen, ohne die Datei zu laden.
 pub fn check_support(h: &llmc_gguf::GgufHeader) -> Result<(), String> {
     let arch = h.metadata.get("general.architecture").and_then(llmc_gguf::Value::as_str).unwrap_or("");
+    if embed::is_encoder_arch(arch) {
+        return Err(embed::encoder_reason(arch));
+    }
     if !SUPPORTED_ARCHS.contains(&arch) {
         return Err(format!("Architektur {arch:?} kann die eigene Engine noch nicht rechnen"));
     }

@@ -114,6 +114,10 @@ fn entry_from_file(backend: &'static str, id: String, path: PathBuf) -> ModelEnt
         },
         (_, Some(t)) => Fact::known_with_note(t.contains("tools"), "laut Chat-Vorlage"),
     };
+    let embedding = match header.as_ref() {
+        Some(h) => Fact::known_with_note(is_embedding_model(h), "laut GGUF-Kopf"),
+        None => Fact::unknown("GGUF-Kopf nicht lesbar"),
+    };
     // Die eigene Engine sagt vorab, ob sie das Modell rechnen kann.
     let arch = match (backend, header.as_ref().map(llmc_infer::check_support)) {
         ("llmcraft", Some(Err(why))) => match arch.value.clone() {
@@ -136,8 +140,15 @@ fn entry_from_file(backend: &'static str, id: String, path: PathBuf) -> ModelEnt
         keep_alive_remaining_s: Fact::unsupported("dieses Backend kennt keine Haltedauer"),
         thinking,
         tools,
+        embedding,
         path: Some(path),
     }
+}
+
+/// Embedding-Modell: Encoder-Architektur (BERT …) oder ein `pooling_type` in den Metadaten.
+fn is_embedding_model(h: &llmc_gguf::GgufHeader) -> bool {
+    let arch = h.metadata.get("general.architecture").and_then(llmc_gguf::Value::as_str).unwrap_or("");
+    llmc_infer::embed::is_encoder_arch(arch) || h.metadata.contains_key(&format!("{arch}.pooling_type"))
 }
 
 #[cfg(test)]

@@ -1,10 +1,11 @@
 //! Ein geladenes Modell mit Tokenizer, Chat-Vorlage und KV-Cache: nimmt einen
 //! Verlauf entgegen und liefert die Antwort Stück für Stück.
 
+use crate::embed::{l2_normalize, pool, pooling_of, Embedding, Pooling};
 use crate::model::{KvCache, Model};
 use crate::sampler::{Sampler, SamplerConfig};
 use crate::template::{ChatTemplate, Msg};
-use crate::tokenizer::Tokenizer;
+use crate::tokenizer::{Segment, Tokenizer};
 use crate::tools::{Tool, ToolParser};
 use std::path::Path;
 use std::time::Instant;
@@ -104,6 +105,49 @@ impl Session {
     /// Belegter Speicher des KV-Caches in Bytes.
     pub fn cache_bytes(&self) -> usize {
         self.cache.bytes()
+    }
+
+    /// Pooling des Modells, wenn es ein Embedding-Modell ist; sonst der Grund.
+    pub fn pooling(&self) -> Result<Pooling, String> {
+        pooling_of(&self.model.file)
+    }
+
+    /// Tokens eines Textes für ein Embedding: Sondertokens im Text gelten
+    /// (wie bei llama.cpp), BOS und EOS kommen dazu, wenn das Modell sie will.
+    pub fn embed_tokens(&self, text: &str) -> Vec<u32> {
+        let mut t = self.tokenizer.encode(&[Segment { text, special: true }], true);
+        if self.tokenizer.add_eos {
+            if let Some(eos) = self.tokenizer.eos {
+                t.push(eos);
+            }
+        }
+        t
+    }
+
+    /// Embedding eines Textes: Zustände nach der letzten Normierung, nach dem
+    /// Pooling des Modells zusammengefasst und L2-normiert. Nutzt einen eigenen
+    /// Cache, der KV-Cache des Chats bleibt unberührt.
+    pub fn embed(&self, text: &str) -> Result<Embedding, String> {
+        let pooling = self.pooling()?;
+        let tokens = self.embed_tokens(text);
+        if tokens.is_empty() {
+            return Err("leerer Text ergibt keine Tokens".into());
+        }
+        if tokens.len() > self.context() {
+            return Err(format!(
+                "Text hat {} Tokens, der Kontext nur {}; Text kürzen oder mehr Kontext einstellen",
+                tokens.len(),
+                self.context()
+            ));
+        }
+        let mut cache = self.model.new_cache(tokens.len());
+        let hidden = self.model.hidden(&tokens, &mut cache)?;
+        let mut vector = pool(&hidden, self.model.cfg.n_embd, pooling);
+        l2_normalize(&mut vector);
+        if vector.iter().any(|x| !x.is_finite()) {
+            return Err("Embedding enthält ungültige Werte (NaN oder unendlich)".into());
+        }
+        Ok(Embedding { vector, tokens: tokens.len() })
     }
 
     /// Tokenisiert den Verlauf so, wie er ins Modell geht.

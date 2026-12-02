@@ -38,7 +38,7 @@ pub use ollama::Ollama;
 
 use async_trait::async_trait;
 use llmc_core::{ChatRequest, Event, Fact, LoadOptions};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -80,6 +80,8 @@ pub struct ModelEntry {
     pub keep_alive_remaining_s: Fact<u64>,
     pub thinking: Fact<bool>,
     pub tools: Fact<bool>,
+    /// Embedding-Modell (liefert Vektoren statt Text).
+    pub embedding: Fact<bool>,
     /// Pfad der GGUF-Datei, wenn bekannt.
     pub path: Option<PathBuf>,
 }
@@ -90,6 +92,112 @@ impl ModelEntry {
     }
 }
 
+/// Anfrage nach Embeddings: ein Vektor je Text.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EmbedRequest {
+    /// Modell-ID innerhalb des Backends (ohne Präfix).
+    pub model: String,
+    pub input: Vec<String>,
+    pub load: LoadOptions,
+}
+
+/// Messwerte einer Embedding-Anfrage.
+#[derive(Debug, Clone, Serialize)]
+pub struct EmbedMetrics {
+    pub total_ms: Fact<f64>,
+    pub load_ms: Fact<f64>,
+    /// Gerechnete Tokens aller Texte zusammen.
+    pub prompt_tokens: Fact<u64>,
+    pub tokens_per_second: Fact<f64>,
+    /// Wie die Tokens zu einem Vektor wurden (`mean`, `cls`, `last`).
+    pub pooling: Fact<String>,
+    /// Haben alle Vektoren die Länge 1?
+    pub normalized: Fact<bool>,
+}
+
+impl EmbedMetrics {
+    pub fn unknown(note: &str) -> Self {
+        Self {
+            total_ms: Fact::unknown(note),
+            load_ms: Fact::unknown(note),
+            prompt_tokens: Fact::unknown(note),
+            tokens_per_second: Fact::unknown(note),
+            pooling: Fact::unknown(note),
+            normalized: Fact::unknown(note),
+        }
+    }
+}
+
+/// Ergebnis: Vektoren in der Reihenfolge der Texte.
+#[derive(Debug, Clone, Serialize)]
+pub struct Embeddings {
+    pub vectors: Vec<Vec<f32>>,
+    pub dimensions: usize,
+    pub metrics: EmbedMetrics,
+    /// Hinweise, z. B. eine ignorierte GPU-Wahl.
+    pub notes: Vec<String>,
+}
+
+/// Warum keine Embeddings kamen.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", content = "message", rename_all = "snake_case")]
+pub enum EmbedError {
+    /// Abgelehnt: Modell, Backend oder Anfrage passen nicht (z. B. kein
+    /// Embedding-Modell, Encoder in der eigenen Engine, Text zu lang).
+    Unsupported(String),
+    /// Ein Fehler beim Rechnen oder in der Verbindung.
+    Failed(String),
+}
+
+impl EmbedError {
+    pub fn message(&self) -> &str {
+        match self {
+            EmbedError::Unsupported(m) | EmbedError::Failed(m) => m,
+        }
+    }
+}
+
+impl std::fmt::Display for EmbedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl std::error::Error for EmbedError {}
+
+impl From<String> for EmbedError {
+    fn from(m: String) -> Self {
+        EmbedError::Failed(m)
+    }
+}
+
+impl From<&str> for EmbedError {
+    fn from(m: &str) -> Self {
+        EmbedError::Failed(m.to_string())
+    }
+}
+
+/// HTTP-Fehler eines Adapters: 4xx heißt abgelehnt, sonst fehlgeschlagen.
+pub(crate) fn http_embed_error(status: reqwest::StatusCode, message: String) -> EmbedError {
+    if status.is_client_error() {
+        EmbedError::Unsupported(message)
+    } else {
+        EmbedError::Failed(message)
+    }
+}
+
+/// Haben alle Vektoren (fast genau) die Länge 1? Gemessen, nicht angenommen.
+pub fn measure_normalized(vectors: &[Vec<f32>]) -> Fact<bool> {
+    if vectors.is_empty() {
+        return Fact::unknown("keine Vektoren");
+    }
+    let unit = vectors.iter().all(|v| {
+        let len = v.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt();
+        (len - 1.0).abs() < 1e-3
+    });
+    Fact::known_with_note(unit, "an den Vektoren gemessen")
+}
+
 #[async_trait]
 pub trait Backend: Send + Sync {
     fn id(&self) -> &'static str;
@@ -97,6 +205,12 @@ pub trait Backend: Send + Sync {
     async fn models(&self) -> Result<Vec<ModelEntry>, String>;
     /// Schickt Ereignisse in `tx`, endet mit `Done` oder `Error`.
     async fn chat(&self, req: ChatRequest, tx: mpsc::Sender<Event>);
+    /// Ein Vektor je Text aus `req.input`. Backends, die das nicht können,
+    /// lehnen mit Grund ab.
+    async fn embed(&self, req: EmbedRequest) -> Result<Embeddings, EmbedError> {
+        let _ = req;
+        Err(EmbedError::Unsupported(format!("das Backend {} liefert keine Embeddings", self.id())))
+    }
     /// Lädt ein Modell vor, ohne zu antworten (Vorwärmen). `pin` heftet es
     /// zusätzlich an.
     async fn load(&self, model: &str, opts: &LoadOptions, pin: bool) -> Result<LoadReport, String> {
@@ -292,6 +406,44 @@ impl Engine {
         )
     }
 
+    /// Embeddings für `req.input` mit Modell `model`. Prüft, dass je Text
+    /// genau ein Vektor gleicher Breite zurückkommt.
+    pub async fn embed(&self, model: &ModelEntry, mut req: EmbedRequest) -> Result<Embeddings, EmbedError> {
+        use EmbedError::Unsupported;
+        if req.input.is_empty() {
+            return Err(Unsupported("input ist leer: mindestens einen Text angeben".into()));
+        }
+        if req.input.len() > MAX_EMBED_INPUTS {
+            return Err(Unsupported(format!("höchstens {MAX_EMBED_INPUTS} Texte je Anfrage")));
+        }
+        if req.input.iter().any(|t| t.is_empty()) {
+            return Err(Unsupported("input enthält einen leeren Text".into()));
+        }
+        if model.embedding.get() == Some(&false) {
+            return Err(Unsupported(format!(
+                "{} ist kein Embedding-Modell{}",
+                model.full_name(),
+                model.embedding.note.as_ref().map(|n| format!(" ({n})")).unwrap_or_default()
+            )));
+        }
+        let backend = self.backend(model.backend).ok_or("unbekanntes Backend")?;
+        req.model = model.id.clone();
+        let n = req.input.len();
+        let mut out = backend.embed(req).await?;
+        if out.vectors.len() != n {
+            return Err(format!("{} lieferte {} Vektoren für {n} Texte", model.backend, out.vectors.len()).into());
+        }
+        let dim = out.vectors[0].len();
+        if dim == 0 || out.vectors.iter().any(|v| v.len() != dim) {
+            return Err(format!("{} lieferte Vektoren unterschiedlicher oder leerer Breite", model.backend).into());
+        }
+        out.dimensions = dim;
+        if !out.metrics.normalized.is_known() {
+            out.metrics.normalized = measure_normalized(&out.vectors);
+        }
+        Ok(out)
+    }
+
     pub async fn shutdown(&self) {
         futures_util::future::join_all(self.backends.iter().map(|b| b.shutdown())).await;
     }
@@ -310,6 +462,33 @@ pub(crate) fn http() -> reqwest::Client {
         .expect("HTTP-Client")
 }
 
+/// Liest eine Antwort im OpenAI-Format (`data[].embedding`, `usage`): Vektoren
+/// nach `index` geordnet und die Zahl der Tokens, falls genannt.
+pub(crate) fn parse_openai_embeddings(v: &serde_json::Value, who: &str) -> Result<(Vec<Vec<f32>>, Option<u64>), String> {
+    let data = v["data"].as_array().ok_or_else(|| format!("{who}: data fehlt in der Antwort"))?;
+    let mut rows: Vec<(u64, Vec<f32>)> = Vec::with_capacity(data.len());
+    for (i, d) in data.iter().enumerate() {
+        let vec = d["embedding"]
+            .as_array()
+            .ok_or_else(|| format!("{who}: embedding ist keine Liste von Zahlen"))?
+            .iter()
+            .map(|x| x.as_f64().map(|f| f as f32))
+            .collect::<Option<Vec<f32>>>()
+            .ok_or_else(|| format!("{who}: Vektor enthält keine Zahl"))?;
+        rows.push((d["index"].as_u64().unwrap_or(i as u64), vec));
+    }
+    rows.sort_by_key(|r| r.0);
+    if rows.iter().enumerate().any(|(i, r)| r.0 != i as u64) {
+        return Err(format!("{who}: Vektoren mit lückenhaftem index"));
+    }
+    // 0 Tokens für vorhandene Texte ist kein Messwert (LM Studio meldet das so).
+    let tokens = v["usage"]["prompt_tokens"].as_u64().filter(|&n| n > 0 || rows.is_empty());
+    Ok((rows.into_iter().map(|r| r.1).collect(), tokens))
+}
+
+/// Höchstens so viele Texte je Embedding-Anfrage.
+pub const MAX_EMBED_INPUTS: usize = 2048;
+
 /// Antwort eines Adapters, dessen Server gar nicht läuft. Für optionale
 /// Backends ist das kein Fehler, nur ein Zustand.
 pub(crate) const NOT_RUNNING: &str = "läuft nicht";
@@ -325,4 +504,31 @@ pub(crate) fn request_error(e: reqwest::Error) -> String {
 /// Millisekunden seit `start`.
 pub(crate) fn ms_since(start: std::time::Instant) -> f64 {
     start.elapsed().as_secs_f64() * 1000.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{measure_normalized, parse_openai_embeddings};
+    use serde_json::json;
+
+    #[test]
+    fn reads_openai_embeddings_in_index_order() {
+        let v = json!({"data": [{"index": 1, "embedding": [0.0, 1.0]}, {"index": 0, "embedding": [1.0, 0.0]}],
+                       "usage": {"prompt_tokens": 5, "total_tokens": 5}});
+        let (vecs, tokens) = parse_openai_embeddings(&v, "x").unwrap();
+        assert_eq!(vecs, vec![vec![1.0, 0.0], vec![0.0, 1.0]]);
+        assert_eq!(tokens, Some(5));
+        let zero = json!({"data": [{"embedding": [1.0]}], "usage": {"prompt_tokens": 0}});
+        assert_eq!(parse_openai_embeddings(&zero, "x").unwrap().1, None, "0 Tokens ist kein Messwert");
+        let gap = json!({"data": [{"index": 0, "embedding": [1.0]}, {"index": 2, "embedding": [1.0]}]});
+        assert!(parse_openai_embeddings(&gap, "x").unwrap_err().contains("index"));
+        assert!(parse_openai_embeddings(&json!({"data": [{"embedding": "AAAA"}]}), "x").is_err());
+    }
+
+    #[test]
+    fn normalization_is_measured() {
+        assert_eq!(measure_normalized(&[vec![0.6, 0.8]]).get(), Some(&true));
+        assert_eq!(measure_normalized(&[vec![0.6, 0.8], vec![3.0, 4.0]]).get(), Some(&false));
+        assert!(!measure_normalized(&[]).is_known());
+    }
 }

@@ -9,7 +9,7 @@
 
 use crate::local::{gguf_total_size, local_models};
 use crate::pool::{Lease, Limits, Pool};
-use crate::{Backend, BackendHealth, LoadReport, ModelEntry, ModelState, DEFAULT_CONTEXT};
+use crate::{Backend, BackendHealth, EmbedError, EmbedMetrics, EmbedRequest, Embeddings, LoadReport, ModelEntry, ModelState, DEFAULT_CONTEXT};
 use async_trait::async_trait;
 use llmc_core::{ChatRequest, Event, Fact, GpuMode, LoadOptions, Metrics, Phase, Role, Sampling, ToolCall, DEFAULT_KEEP_ALIVE_SECS};
 use llmc_infer::{CallMsg, GenEvent, GenerateParams, Msg, SamplerConfig, Session, StopReason, Tool};
@@ -149,6 +149,29 @@ impl Backend for Native {
         }
     }
 
+    async fn embed(&self, req: EmbedRequest) -> Result<Embeddings, EmbedError> {
+        let start = Instant::now();
+        req.load.check().map_err(EmbedError::Unsupported)?;
+        let path = self.path_of(&req.model).await?;
+        // Vor dem Laden prüfen: Ein Chat-Modell oder ein Encoder soll nicht
+        // erst Gigabytes laden, nur um dann abgelehnt zu werden.
+        let p2 = path.clone();
+        let header = tokio::task::spawn_blocking(move || llmc_gguf::read_header_from_file(&p2))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        llmc_infer::embed::pooling_from_header(&header).map_err(EmbedError::Unsupported)?;
+        llmc_infer::check_support(&header).map_err(EmbedError::Unsupported)?;
+
+        let (pool, cancel) = (self.pool().clone(), self.cancel.clone());
+        match tokio::task::spawn_blocking(move || embed_blocking(&pool, &cancel, path, req, start)).await {
+            Ok(r) => r,
+            // Der Pool hat das Modell verworfen, die nächste Anfrage lädt sauber neu.
+            Err(e) => Err(format!("Engine abgestürzt, Modell wurde entladen: {e}").into()),
+        }
+    }
+
     async fn load(&self, model: &str, opts: &LoadOptions, pin: bool) -> Result<LoadReport, String> {
         opts.check()?;
         if opts.keep_alive == Some(0) && !pin {
@@ -219,6 +242,76 @@ impl Backend for Native {
         })
         .await;
     }
+}
+
+/// Embeddings im Blocking-Thread: über den Pool anstellen, laden (falls
+/// nötig), dann Text für Text rechnen. Ist das Modell schon geladen und keine
+/// Kontextlänge verlangt, bleibt es, wie es ist.
+fn embed_blocking(
+    pool: &Arc<Pool<Session>>,
+    cancel: &AtomicBool,
+    path: PathBuf,
+    req: EmbedRequest,
+    start: Instant,
+) -> Result<Embeddings, EmbedError> {
+    let alive = || !cancel.load(Ordering::SeqCst);
+    let mut lease = pool.acquire(&path, &mut |_| alive())?;
+    if !alive() {
+        return Err("abgebrochen: LLM Craft wird beendet".into());
+    }
+    if let Some(k) = req.load.keep_alive {
+        lease.set_keep_alive(Duration::from_secs(k as u64));
+    }
+    let ctx = match (req.load.context_length, lease.model()) {
+        (Some(c), _) => c as usize,
+        (None, Some(m)) => m.requested_ctx,
+        (None, None) => DEFAULT_CONTEXT as usize,
+    };
+    let mut notes = Vec::new();
+    let mut collect = |ev: Event| {
+        if let Event::Status { note: Some(n), .. } = ev {
+            notes.push(n);
+        }
+        true
+    };
+    let load_start = Instant::now();
+    let reloaded = ensure_loaded(&mut lease, &path, ctx, req.load.gpu, &mut collect, &alive)?;
+    let load_ms = load_start.elapsed().as_secs_f64() * 1000.0;
+    // Hinweise behalten (Kontext begrenzt, Verdrängung, GPU), den Ladeschritt selbst nicht.
+    notes.retain(|n| !n.starts_with("lädt "));
+    let session = &lease.model().expect("eben geladen").model;
+    let pooling = session.pooling().map_err(EmbedError::Unsupported)?;
+
+    let compute = Instant::now();
+    let mut vectors = Vec::with_capacity(req.input.len());
+    let mut tokens = 0u64;
+    for (i, text) in req.input.iter().enumerate() {
+        if !alive() {
+            return Err("abgebrochen: LLM Craft wird beendet".into());
+        }
+        // Fehler eines Textes (zu lang, leer) liegen an der Anfrage.
+        let e = session
+            .embed(text)
+            .map_err(|e| EmbedError::Unsupported(if req.input.len() > 1 { format!("Text {}: {e}", i + 1) } else { e }))?;
+        tokens += e.tokens as u64;
+        vectors.push(e.vector);
+    }
+    let compute_ms = compute.elapsed().as_secs_f64() * 1000.0;
+    drop(lease);
+
+    let mut m = EmbedMetrics::unknown("nicht gemessen");
+    m.total_ms = Fact::known(start.elapsed().as_secs_f64() * 1000.0);
+    m.load_ms = if reloaded { Fact::known(load_ms) } else { Fact::known_with_note(0.0, "war schon geladen") };
+    m.prompt_tokens = Fact::known(tokens);
+    m.tokens_per_second = if compute_ms > 0.0 {
+        Fact::known(tokens as f64 / (compute_ms / 1000.0))
+    } else {
+        Fact::unknown("zu schnell zum Messen")
+    };
+    m.pooling = Fact::known_with_note(pooling.as_str().to_string(), "laut GGUF-Kopf");
+    m.normalized = Fact::known_with_note(true, "L2-normiert");
+    let dimensions = vectors.first().map(Vec::len).unwrap_or(0);
+    Ok(Embeddings { vectors, dimensions, metrics: m, notes })
 }
 
 /// Lädt das Modell in die Spur, falls nötig, und verdrängt dabei andere.

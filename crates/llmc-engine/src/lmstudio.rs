@@ -1,7 +1,7 @@
 //! Adapter für einen laufenden LM-Studio-Server (REST-API v0).
 
 use crate::sse::{base_metrics, openai_messages, openai_tools, pump_openai};
-use crate::{http, Backend, BackendHealth, LoadReport, ModelEntry, ModelState};
+use crate::{http, Backend, BackendHealth, EmbedError, EmbedMetrics, EmbedRequest, Embeddings, LoadReport, ModelEntry, ModelState};
 use async_trait::async_trait;
 use llmc_core::{ChatRequest, Event, Fact, GpuMode, LoadOptions, Phase, Sampling};
 use serde_json::{json, Value};
@@ -68,8 +68,6 @@ impl Backend for LmStudio {
             .raw_models()
             .await?
             .iter()
-            // Embedding-Modelle können nicht chatten.
-            .filter(|m| m["type"].as_str() != Some("embeddings"))
             .filter_map(|m| {
                 let id = m["id"].as_str()?.to_string();
                 let s = |k: &str, what: &str| {
@@ -95,11 +93,60 @@ impl Backend for LmStudio {
                         Some(c) => Fact::known(c.contains(&"tool_use")),
                         None => Fact::unsupported("LM Studio meldet keine Fähigkeiten"),
                     },
+                    embedding: match m["type"].as_str() {
+                        Some(t) => Fact::known_with_note(t == "embeddings", format!("LM Studio: Typ {t:?}")),
+                        None => Fact::unsupported("LM Studio nennt den Typ nicht"),
+                    },
                     path: None,
                     id,
                 })
             })
             .collect())
+    }
+
+    async fn embed(&self, req: EmbedRequest) -> Result<Embeddings, EmbedError> {
+        if req.load.keep_alive.is_some() {
+            return Err(EmbedError::Unsupported(LMS_RESIDENCY.into()));
+        }
+        if req.load.context_length.is_some() || req.load.gpu != GpuMode::Auto {
+            return Err(EmbedError::Unsupported("LM Studio übernimmt Kontextlänge und GPU-Anteil nur beim Laden – \
+                        mit `lms load <modell> --context-length N` laden oder die Optionen weglassen"
+                .into()));
+        }
+        let start = Instant::now();
+        let info = self.raw_models().await?.into_iter().find(|m| m["id"].as_str() == Some(&req.model));
+        let was_loaded = info.as_ref().is_some_and(|m| m["state"].as_str() == Some("loaded"));
+        let body = json!({"model": req.model, "input": req.input});
+        let resp = self
+            .http
+            .post(format!("{}/api/v0/embeddings", self.base))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| format!("LM Studio nicht erreichbar: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(crate::http_embed_error(status, format!("LM Studio: HTTP {status}: {text}")));
+        }
+        let v: Value = resp.json().await.map_err(|e| format!("LM Studio: Antwort nicht lesbar: {e}"))?;
+        let (vectors, tokens) = crate::parse_openai_embeddings(&v, "LM Studio")?;
+        let total = crate::ms_since(start);
+        let mut m = EmbedMetrics::unknown("LM Studio meldet das nicht");
+        m.total_ms = Fact::known_with_note(total, "gemessen am Client");
+        m.load_ms = if was_loaded {
+            Fact::known_with_note(0.0, "war schon geladen")
+        } else {
+            Fact::unsupported("LM Studio meldet die Ladezeit nicht (in der Gesamtzeit enthalten)")
+        };
+        m.prompt_tokens = Fact::from_option(tokens, "LM Studio zählt die Tokens nicht (meldet 0)");
+        m.tokens_per_second = match tokens {
+            Some(n) if was_loaded && total > 0.0 => Fact::known_with_note(n as f64 / (total / 1000.0), "aus der Gesamtzeit"),
+            _ => Fact::unsupported("LM Studio meldet keine Rechenzeit"),
+        };
+        m.pooling = Fact::unsupported("LM Studio nennt das Pooling nicht");
+        let dimensions = vectors.first().map(Vec::len).unwrap_or(0);
+        Ok(Embeddings { vectors, dimensions, metrics: m, notes: Vec::new() })
     }
 
     async fn load(&self, _model: &str, _opts: &LoadOptions, _pin: bool) -> Result<LoadReport, String> {

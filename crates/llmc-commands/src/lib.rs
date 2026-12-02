@@ -17,6 +17,7 @@
 pub mod bench;
 mod chat;
 mod doctor;
+mod embed;
 mod hub;
 mod links;
 mod models;
@@ -26,6 +27,7 @@ pub mod schema;
 pub use bench::{bench, BenchArgs, BenchPoint, BenchReport, BenchRun, Stat};
 pub use chat::{chat, ChatArgs, ChatResult};
 pub use doctor::{doctor, DoctorArgs, DoctorReport};
+pub use embed::{embed, EmbedArgs, EmbedResult};
 pub use hub::{search, SearchArgs};
 pub use links::{links, Links, LinksArgs};
 pub use models::{models, ModelsArgs};
@@ -242,6 +244,7 @@ impl Registry {
         r.add(Box::new(links::Cmd));
         r.add(Box::new(doctor::Cmd));
         r.add(Box::new(models::Cmd));
+        r.add(Box::new(embed::Cmd));
         r.add(Box::new(hub::SearchCmd));
         r.add(Box::new(chat::Cmd));
         r.add(Box::new(residency::LoadCmd));

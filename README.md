@@ -107,7 +107,29 @@ Noch nicht dabei: Rechnen auf der GPU. Bis dahin kann ein vorhandener `llama-ser
 | `batch` | mehrere Befehle nacheinander, Halt beim ersten Fehler |
 | `chat` | ein lokales Modell antworten lassen (Kurzform für `chat.send`) |
 
-Befehle bisher: `app.links`, `app.doctor`, `models.list`, `models.embed`, `hub.search`, `chat.send`, `bench.run`, `models.load`, `models.unload`, `models.pin`, `models.unpin`. Sie liegen im Crate `llmc-commands` und lassen sich auch direkt aus Rust aufrufen (typisierte Funktionen wie `llmc_commands::chat`).
+Befehle (über `run_command` oder `batch`):
+
+| Befehl | Wirkung | Zweck |
+|---|---|---|
+| `app.links` | `read` | Quellcode und Links der ArtCraft-Suite |
+| `app.doctor` | `network` | Backends, GPU, Speicher, Modellordner und Hugging Face prüfen |
+| `models.list` | `read` | alle Modelle aller Backends |
+| `models.info` | `network` | Metadaten einer GGUF-Datei, lokal oder auf Hugging Face per HTTP-Range |
+| `models.fit` | `network` | passt das Modell bei `context_length` und `kv`? Ampel mit Grund, auch „nicht abschätzbar“ |
+| `models.pull` | `files` | Variante eines Repos herunterladen: fortsetzbar, mit SHA-256-Prüfung, Fortschritt und Abbruch |
+| `models.load` | `load` | Modell vorwärmen, mit `keep_alive` oder angeheftet |
+| `models.unload` | `load` | Speicher eines geladenen Modells freigeben |
+| `models.pin` | `load` | geladenes Modell anheften: wird nicht verdrängt und läuft nicht ab |
+| `models.unpin` | `load` | angeheftetes Modell lösen |
+| `models.embed` | `load` | Embedding-Vektoren je Text |
+| `hub.search` | `network` | GGUF-Repos auf Hugging Face suchen |
+| `hub.files` | `network` | GGUF-Varianten eines Repos mit Hardware-Ampel |
+| `chat.send` | `load` | ein lokales Modell antworten lassen |
+| `bench.run` | `load` | Prompt- und Generierungstempo je Kontextlänge messen |
+
+Schickt der Client bei `tools/call` ein `_meta.progressToken` mit, melden lange Befehle Fortschritt über `notifications/progress`: `models.pull` die übertragenen Bytes samt Gesamtgröße, `chat.send` Phasen (lädt Modell, liest Prompt, schreibt) und erzeugte Textstücke. `notifications/cancelled` bricht einen laufenden oder noch wartenden Aufruf ab; er bekommt dann keine Antwort. Ein abgebrochener `models.pull` setzt beim nächsten Aufruf an derselben Stelle fort.
+
+Sie liegen im Crate `llmc-commands` und lassen sich auch direkt aus Rust aufrufen (typisierte Funktionen wie `llmc_commands::chat` oder `llmc_commands::pull`). Die CLI-Befehle `search`, `files`, `info`, `fit` und `pull` nutzen dieselben Funktionen.
 
 Einbinden, z. B. in Claude Code:
 

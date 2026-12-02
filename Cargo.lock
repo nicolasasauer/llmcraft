@@ -4015,6 +4015,7 @@ dependencies = [
  "futures-util",
  "llmc-core",
  "llmc-engine",
+ "llmc-gguf",
  "llmc-hub",
  "llmc-hw",
  "reqwest 0.12.28",
@@ -4100,6 +4101,7 @@ version = "0.1.0"
 dependencies = [
  "craft-mcp-server",
  "llmc-commands",
+ "llmc-core",
  "serde_json",
  "tokio",
  "tokio-util",

@@ -48,7 +48,7 @@ pub struct RunArgs {
     pub hide_reasoning: bool,
 }
 
-fn parse_gpu(s: &str) -> Result<GpuMode, String> {
+pub(crate) fn parse_gpu(s: &str) -> Result<GpuMode, String> {
     match s {
         "auto" => Ok(GpuMode::Auto),
         "max" => Ok(GpuMode::Max),

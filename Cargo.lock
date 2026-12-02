@@ -3995,6 +3995,7 @@ dependencies = [
  "dirs 6.0.0",
  "futures-util",
  "indicatif",
+ "llmc-commands",
  "llmc-core",
  "llmc-engine",
  "llmc-gguf",

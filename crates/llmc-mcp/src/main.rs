@@ -14,11 +14,20 @@
 //! Fortschritt; deshalb liest dieser Server die Zeilen selbst
 //! ([`mcp::read_message`]) und schreibt Antworten und Meldungen über dieselbe
 //! gesperrte Ausgabe.
+//!
+//! Abbruch: Ein eigener Faden liest die Eingabe, auch während ein Aufruf
+//! läuft. `notifications/cancelled` mit der `requestId` des laufenden
+//! `tools/call` löst dessen [`CancellationToken`] aus; gilt sie einer Anfrage,
+//! die noch wartet, wird diese gar nicht erst ausgeführt. Wie MCP es verlangt,
+//! bekommt eine abgebrochene Anfrage keine Antwort. Schließt der Client die
+//! Eingabe, wird der laufende Aufruf ebenfalls abgebrochen. Ein abgebrochener
+//! `models.pull` lässt seine `.part`-Datei liegen und setzt beim nächsten Mal fort.
 
 use craft_mcp_server::{self as mcp, Effect, Incoming, Info, Options, Server, Tools};
-use llmc_commands::{CmdError, Ctx, ErrorKind, Progress, Registry, Step};
+use llmc_commands::{CancellationToken, CmdError, Ctx, ErrorKind, Progress, Registry, Step};
 use llmc_core::Event;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
@@ -47,19 +56,99 @@ struct LlmTools {
     out: Out,
     /// `progressToken` des laufenden `tools/call`, falls der Client einen mitgab.
     progress_token: Option<Value>,
+    /// Bricht den laufenden `tools/call` ab; je Aufruf neu.
+    cancel: CancellationToken,
 }
 
-/// `params._meta.progressToken` einer `tools/call`-Anfrage (Zeichenkette oder Zahl).
-fn progress_token(line: &str) -> Option<Value> {
-    if !line.contains("progressToken") {
+/// Was der Server vor dem Ausführen über eine `tools/call`-Anfrage wissen muss.
+#[derive(Debug, PartialEq)]
+struct Call {
+    /// `id` als JSON-Text, damit `1` und `"1"` verschieden bleiben.
+    id: String,
+    progress_token: Option<Value>,
+}
+
+/// Eine `tools/call`-Anfrage mit `id` (Zeichenkette oder Zahl), sonst `None`.
+fn peek_call(line: &str) -> Option<Call> {
+    if !line.contains("tools/call") {
         return None;
     }
     let msg: Value = serde_json::from_str(line).ok()?;
-    if msg.get("method").and_then(Value::as_str) != Some("tools/call") || msg.get("id").is_none() {
+    if msg.get("method").and_then(Value::as_str) != Some("tools/call") {
         return None;
     }
-    let t = msg.get("params")?.get("_meta")?.get("progressToken")?;
-    (t.is_string() || t.is_number()).then(|| t.clone())
+    let id = msg.get("id").filter(|i| i.is_string() || i.is_number())?.to_string();
+    let progress_token = msg
+        .get("params")
+        .and_then(|p| p.get("_meta"))
+        .and_then(|m| m.get("progressToken"))
+        .filter(|t| t.is_string() || t.is_number())
+        .cloned();
+    Some(Call { id, progress_token })
+}
+
+/// `params.requestId` einer `notifications/cancelled`, als JSON-Text.
+fn cancelled_request(line: &str) -> Option<String> {
+    if !line.contains("notifications/cancelled") {
+        return None;
+    }
+    let msg: Value = serde_json::from_str(line).ok()?;
+    if msg.get("method").and_then(Value::as_str) != Some("notifications/cancelled") || msg.get("id").is_some() {
+        return None;
+    }
+    let id = msg.get("params")?.get("requestId")?;
+    (id.is_string() || id.is_number()).then(|| id.to_string())
+}
+
+/// Höchstzahl gemerkter Abbrüche für Anfragen, die noch nicht liefen.
+const MAX_PENDING_CANCELS: usize = 1024;
+
+/// Welche Anfrage läuft und welche abgebrochen wurden, bevor sie liefen.
+/// Geteilt zwischen dem Lesefaden und der Ausführung.
+#[derive(Default)]
+struct Cancels {
+    running: Option<(String, CancellationToken)>,
+    pending: HashSet<String>,
+}
+
+impl Cancels {
+    /// Abbruch für Anfrage `id`: läuft sie, sofort; sonst beim Start.
+    fn cancel(&mut self, id: String) {
+        match &self.running {
+            Some((r, token)) if *r == id => token.cancel(),
+            _ => {
+                if self.pending.len() >= MAX_PENDING_CANCELS {
+                    self.pending.clear();
+                }
+                self.pending.insert(id);
+            }
+        }
+    }
+
+    /// Beginnt Anfrage `id`; `None`, wenn sie schon abgebrochen wurde.
+    fn start(&mut self, id: &str) -> Option<CancellationToken> {
+        if self.pending.remove(id) {
+            return None;
+        }
+        let token = CancellationToken::new();
+        self.running = Some((id.to_string(), token.clone()));
+        Some(token)
+    }
+
+    fn finish(&mut self) {
+        self.running = None;
+    }
+
+    /// Der Client ist weg: den laufenden Aufruf abbrechen.
+    fn cancel_running(&mut self) {
+        if let Some((_, token)) = &self.running {
+            token.cancel();
+        }
+    }
+}
+
+fn lock(c: &Mutex<Cancels>) -> std::sync::MutexGuard<'_, Cancels> {
+    c.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Macht aus [`Progress`] die Werte einer MCP-Fortschrittsmeldung. MCP verlangt,
@@ -173,14 +262,16 @@ impl LlmTools {
         ok(&json!(specs))
     }
 
-    /// Kontext für einen Aufruf: mit Fortschrittskanal, wenn der Client einen Token gab.
+    /// Kontext für einen Aufruf: mit dessen Abbruch und mit Fortschrittskanal,
+    /// wenn der Client einen Token gab.
     fn call_ctx(&self) -> (Ctx, Option<mpsc::UnboundedReceiver<Progress>>, Value) {
+        let ctx = self.ctx.clone().with_cancel(self.cancel.clone());
         match &self.progress_token {
             Some(t) => {
                 let (tx, rx) = mpsc::unbounded_channel();
-                (self.ctx.clone().with_progress(tx), Some(rx), t.clone())
+                (ctx.with_progress(tx), Some(rx), t.clone())
             }
-            None => (self.ctx.clone(), None, Value::Null),
+            None => (ctx, None, Value::Null),
         }
     }
 
@@ -230,7 +321,8 @@ impl Tools for LlmTools {
          Jede Aktion ist ein Befehl: `list_commands` nennt IDs, Parameter-Schema und Wirkung, `run_command` führt einen aus, \
          `batch` mehrere nacheinander (hält beim ersten Fehler an, nimmt nichts zurück). \
          `app.doctor` sagt, welches Backend fehlt und wie man es einrichtet.\n\
-         Mit _meta.progressToken melden lange Befehle (models.pull, chat.send) Fortschritt über notifications/progress.\n\
+         Mit _meta.progressToken melden lange Befehle (models.pull, chat.send) Fortschritt über notifications/progress; \
+         notifications/cancelled bricht einen Aufruf ab (ein abgebrochener models.pull setzt beim nächsten Mal fort).\n\
          Unsichere Werte kommen als Fact {value, certainty, note}: value null heißt unbekannt, nicht 0. \
          Denkschritte stehen in reasoning und gehören nicht in den nächsten Prompt."
             .into()
@@ -305,15 +397,64 @@ impl Tools for LlmTools {
     }
 }
 
-/// Wie [`Server::serve`], merkt sich aber je `tools/call` den `progressToken`
-/// und schreibt über `out`, das auch die Fortschrittsmeldungen nutzen.
-fn serve(server: &mut Server<LlmTools>, mut input: impl std::io::BufRead, out: &Out) -> std::io::Result<()> {
-    while let Some(incoming) = mcp::read_message(&mut input, MAX_LINE)? {
-        let reply = match incoming {
+/// Liest die Eingabe in einem eigenen Faden: Abbrüche wirken sofort, alles
+/// andere geht der Reihe nach an `tx`. Endet mit der Eingabe.
+fn read_input(
+    mut input: impl std::io::BufRead,
+    cancels: Arc<Mutex<Cancels>>,
+    tx: std::sync::mpsc::Sender<std::io::Result<Incoming>>,
+) {
+    loop {
+        let msg = match mcp::read_message(&mut input, MAX_LINE) {
+            Ok(Some(Incoming::Line(line))) => {
+                if let Some(id) = cancelled_request(&line) {
+                    lock(&cancels).cancel(id);
+                    continue;
+                }
+                Ok(Incoming::Line(line))
+            }
+            Ok(Some(refused)) => Ok(refused),
+            Ok(None) => break,
+            Err(e) => Err(e),
+        };
+        let failed = msg.is_err();
+        if tx.send(msg).is_err() || failed {
+            break;
+        }
+    }
+    // Ohne Client hört niemand mehr zu.
+    lock(&cancels).cancel_running();
+}
+
+/// Wie [`Server::serve`], aber mit Fortschritt und Abbruch je `tools/call`.
+/// Antworten und Fortschrittsmeldungen gehen über `out`.
+fn serve(server: &mut Server<LlmTools>, input: impl std::io::BufRead + Send + 'static, out: &Out) -> std::io::Result<()> {
+    let cancels = Arc::new(Mutex::new(Cancels::default()));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = {
+        let cancels = cancels.clone();
+        std::thread::spawn(move || read_input(input, cancels, tx))
+    };
+    for incoming in rx {
+        let reply = match incoming? {
             Incoming::Line(line) => {
-                server.tools().progress_token = progress_token(&line);
+                let call = peek_call(&line);
+                let token = match &call {
+                    Some(c) => match lock(&cancels).start(&c.id) {
+                        Some(t) => Some(t),
+                        None => continue, // vor dem Start abgebrochen: nicht ausführen, nicht antworten
+                    },
+                    None => None,
+                };
+                let tools = server.tools();
+                tools.progress_token = call.and_then(|c| c.progress_token);
+                tools.cancel = token.clone().unwrap_or_default();
                 let reply = server.handle_line(&line);
                 server.tools().progress_token = None;
+                lock(&cancels).finish();
+                if token.is_some_and(|t| t.is_cancelled()) {
+                    continue; // MCP: auf abgebrochene Anfragen keine Antwort
+                }
                 reply
             }
             Incoming::Refused(reply) => Some(reply),
@@ -322,7 +463,22 @@ fn serve(server: &mut Server<LlmTools>, mut input: impl std::io::BufRead, out: &
             write_line(out, &reply)?;
         }
     }
+    let _ = reader.join();
     Ok(())
+}
+
+fn new_server(rt: tokio::runtime::Runtime, out: Out) -> Server<LlmTools> {
+    let tools = LlmTools {
+        rt,
+        ctx: Ctx::with_defaults(),
+        registry: Registry::with_defaults(),
+        out,
+        progress_token: None,
+        cancel: CancellationToken::new(),
+    };
+    let info = Info { name: "llmcraft", title: "LLM Craft", version: env!("CARGO_PKG_VERSION"), max_line: MAX_LINE };
+    let options = Options { website_url: Some(env!("CARGO_PKG_REPOSITORY").into()), tool_errors_as_results: true, ..Options::default() };
+    Server::new(info, tools).with_options(options)
 }
 
 fn main() {
@@ -334,12 +490,9 @@ fn main() {
         }
     };
     let out: Out = Arc::new(Mutex::new(std::io::stdout()));
-    let tools = LlmTools { rt, ctx: Ctx::with_defaults(), registry: Registry::with_defaults(), out: out.clone(), progress_token: None };
-    let info = Info { name: "llmcraft", title: "LLM Craft", version: env!("CARGO_PKG_VERSION"), max_line: MAX_LINE };
-    let options = Options { website_url: Some(env!("CARGO_PKG_REPOSITORY").into()), tool_errors_as_results: true, ..Options::default() };
-    let mut server = Server::new(info, tools).with_options(options);
+    let mut server = new_server(rt, out.clone());
 
-    let served = serve(&mut server, std::io::stdin().lock(), &out);
+    let served = serve(&mut server, std::io::BufReader::new(std::io::stdin()), &out);
 
     // Geladene Modelle freigeben, gestartete llama-server beenden.
     let t = server.tools();
@@ -359,17 +512,83 @@ mod tests {
         Progress::Bytes { done, total: Fact::known(total), note: Some("a.gguf".into()) }
     }
 
+    fn token(line: &str) -> Option<Value> {
+        peek_call(line).and_then(|c| c.progress_token)
+    }
+
     #[test]
     fn token_only_from_tool_calls() {
         let call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"x","_meta":{"progressToken":"t1"}}}"#;
-        assert_eq!(progress_token(call), Some(json!("t1")));
-        let num = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":{"progressToken":7}}}"#;
-        assert_eq!(progress_token(num), Some(json!(7)));
+        assert_eq!(peek_call(call), Some(Call { id: "1".into(), progress_token: Some(json!("t1")) }));
+        let num = r#"{"jsonrpc":"2.0","id":"a","method":"tools/call","params":{"_meta":{"progressToken":7}}}"#;
+        assert_eq!(peek_call(num), Some(Call { id: "\"a\"".into(), progress_token: Some(json!(7)) }));
         let list = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"progressToken":"t"}}}"#;
-        assert_eq!(progress_token(list), None);
+        assert_eq!(peek_call(list), None);
         let obj = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":{"progressToken":{}}}}"#;
-        assert_eq!(progress_token(obj), None);
-        assert_eq!(progress_token(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call"}"#), None);
+        assert_eq!(token(obj), None);
+        assert_eq!(token(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call"}"#), None);
+        assert_eq!(peek_call(r#"{"jsonrpc":"2.0","method":"tools/call"}"#), None, "ohne id keine Anfrage");
+    }
+
+    #[test]
+    fn cancel_notifications_are_recognised() {
+        let c = r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":5,"reason":"x"}}"#;
+        assert_eq!(cancelled_request(c), Some("5".into()));
+        let s = r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"5"}}"#;
+        assert_eq!(cancelled_request(s), Some("\"5\"".into()));
+        let with_id = r#"{"jsonrpc":"2.0","id":1,"method":"notifications/cancelled","params":{"requestId":5}}"#;
+        assert_eq!(cancelled_request(with_id), None);
+        assert_eq!(cancelled_request(r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{}}"#), None);
+    }
+
+    #[test]
+    fn cancel_hits_running_or_pending_call() {
+        let mut c = Cancels::default();
+        let t = c.start("1").unwrap();
+        c.cancel("2".into());
+        assert!(!t.is_cancelled(), "fremde id bricht nicht ab");
+        c.cancel("1".into());
+        assert!(t.is_cancelled());
+        c.finish();
+        assert!(c.start("2").is_none(), "vor dem Start abgebrochen");
+        assert!(c.start("2").is_some(), "nur einmal");
+        c.finish();
+        let t = c.start("3").unwrap();
+        c.cancel_running();
+        assert!(t.is_cancelled());
+    }
+
+    /// Ausgabe, die der Test danach lesen kann.
+    #[derive(Clone, Default)]
+    struct Buf(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Buf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(b)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn cancelled_request_gets_no_reply_and_others_go_on() {
+        let lines = [
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run_command","arguments":{"command":"app.links"}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"run_command","arguments":{"command":"app.links"}}}"#,
+        ];
+        let input = std::io::Cursor::new(lines.join("\n").into_bytes());
+        let buf = Buf::default();
+        let out: Out = Arc::new(Mutex::new(buf.clone()));
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let mut server = new_server(rt, out.clone());
+        serve(&mut server, input, &out).unwrap();
+        let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        let ids: Vec<Value> = text.lines().map(|l| serde_json::from_str::<Value>(l).unwrap()["id"].clone()).collect();
+        assert_eq!(ids, vec![json!(1), json!(3)]);
     }
 
     #[test]

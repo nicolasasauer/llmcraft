@@ -110,7 +110,7 @@ Befehle (über `run_command` oder `batch`):
 | `hub.files` | `network` | GGUF-Varianten eines Repos mit Hardware-Ampel |
 | `chat.send` | `load` | ein lokales Modell antworten lassen |
 
-Schickt der Client bei `tools/call` ein `_meta.progressToken` mit, melden lange Befehle Fortschritt über `notifications/progress`: `models.pull` die übertragenen Bytes samt Gesamtgröße, `chat.send` Phasen (lädt Modell, liest Prompt, schreibt) und erzeugte Textstücke.
+Schickt der Client bei `tools/call` ein `_meta.progressToken` mit, melden lange Befehle Fortschritt über `notifications/progress`: `models.pull` die übertragenen Bytes samt Gesamtgröße, `chat.send` Phasen (lädt Modell, liest Prompt, schreibt) und erzeugte Textstücke. `notifications/cancelled` bricht einen laufenden oder noch wartenden Aufruf ab; er bekommt dann keine Antwort. Ein abgebrochener `models.pull` setzt beim nächsten Aufruf an derselben Stelle fort.
 
 Sie liegen im Crate `llmc-commands` und lassen sich auch direkt aus Rust aufrufen (typisierte Funktionen wie `llmc_commands::chat` oder `llmc_commands::pull`). Die CLI-Befehle `search`, `files`, `info`, `fit` und `pull` nutzen dieselben Funktionen.
 

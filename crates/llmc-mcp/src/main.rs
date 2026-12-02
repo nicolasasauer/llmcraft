@@ -169,19 +169,29 @@ struct Note {
 }
 
 impl ProgressMap {
+    /// Ein Stand `raw` von `total` (Bytes, Bench-Schritte). Fällt `raw` zurück,
+    /// beginnt ein neuer Abschnitt auf dem bisherigen Stand.
+    fn counted(&mut self, raw: f64, total: Option<f64>, message: Option<String>) -> Option<Note> {
+        if raw < self.last_raw {
+            self.base = self.last;
+        }
+        self.last_raw = raw;
+        let progress = self.base + raw;
+        if progress <= self.last {
+            return None;
+        }
+        Some(Note { progress, total: total.map(|t| self.base + t), message })
+    }
+
     fn map(&mut self, p: Progress) -> Option<Note> {
         let note = match p {
-            Progress::Bytes { done, total, note } => {
-                let raw = done as f64;
-                if raw < self.last_raw {
-                    self.base = self.last;
-                }
-                self.last_raw = raw;
-                let progress = self.base + raw;
-                if progress <= self.last {
-                    return None;
-                }
-                Note { progress, total: total.value.map(|t| self.base + t as f64), message: note }
+            Progress::Bytes { done, total, note } => self.counted(done as f64, total.value.map(|t| t as f64), note)?,
+            Progress::Bench { context, run, runs, step, steps, note } => {
+                let message = match run {
+                    0 => format!("Kontext {context}: {note}"),
+                    _ => format!("Kontext {context}, Lauf {run}/{runs}: {note}"),
+                };
+                self.counted(step as f64, Some(steps as f64), Some(message))?
             }
             Progress::Chat { event } => {
                 let message = match event {
@@ -197,6 +207,10 @@ impl ProgressMap {
                         format!("{} Textstücke erzeugt", self.chunks)
                     }
                     Event::Heartbeat => "rechnet noch".into(),
+                    Event::ToolCall { call } => format!("ruft Tool {} auf", call.name),
+                    Event::ToolResult { is_error: false, .. } => "Tool-Ergebnis erhalten".into(),
+                    Event::ToolResult { is_error: true, .. } => "Tool gescheitert".into(),
+                    Event::ApprovalNeeded { call, reason } => format!("wartet auf Freigabe für {}: {reason}", call.name),
                     Event::Done { .. } | Event::Error { .. } => return None,
                 };
                 Note { progress: self.last + 1.0, total: None, message: Some(message) }
@@ -601,6 +615,18 @@ mod tests {
         // Zweiter Download im selben batch beginnt bei 0.
         let b = m.map(bytes(5, 50)).unwrap();
         assert_eq!((b.progress, b.total), (105.0, Some(150.0)));
+    }
+
+    #[test]
+    fn bench_steps_become_progress_with_total() {
+        let mut m = ProgressMap::default();
+        let bench = |step, run| Progress::Bench { context: 4096, run, runs: 3, step, steps: 8, note: "x".into() };
+        let a = m.map(bench(1, 0)).unwrap();
+        assert_eq!((a.progress, a.total), (1.0, Some(8.0)));
+        assert_eq!(a.message.as_deref(), Some("Kontext 4096: x"));
+        let b = m.map(bench(2, 1)).unwrap();
+        assert_eq!(b.message.as_deref(), Some("Kontext 4096, Lauf 1/3: x"));
+        assert!(b.progress > a.progress);
     }
 
     #[test]

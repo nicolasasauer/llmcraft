@@ -3,6 +3,7 @@
 //! Jeder Befehl kann mit `--json` maschinenlesbar antworten, damit Skripte und
 //! Agenten dasselbe tun können wie ein Mensch.
 
+mod bench;
 mod doctor;
 mod hub;
 mod launch;
@@ -84,6 +85,9 @@ enum Cmd {
     /// Chattet mit einem Modell (ohne --prompt: interaktiv)
     Run(run::RunArgs),
 
+    /// Misst Prompt- und Generierungstempo eines Modells bei mehreren Kontextlängen
+    Bench(bench::BenchCliArgs),
+
     /// Startet einen OpenAI-kompatiblen API-Server (nur localhost, außer mit Token)
     Serve(serve::ServeArgs),
 
@@ -119,6 +123,7 @@ async fn main() {
         Cmd::Info { target } => target::info(&target, cli.json).await,
         Cmd::Fit { target, fit } => target::fit(&target, &fit, cli.json).await,
         Cmd::Run(args) => run::run(args, cli.json).await,
+        Cmd::Bench(args) => bench::run(args, cli.json).await,
         Cmd::Serve(args) => serve::run(args, cli.json).await,
         Cmd::Monitor(args) => monitor::run(args, cli.json),
         Cmd::Ui => launch::run_ui(cli.json),

@@ -14,23 +14,29 @@
 //! [`Ctx::progress`] und lassen sich über [`Ctx::cancel`] oder durch Fallenlassen
 //! der Future abbrechen. Unsichere Werte reisen als [`llmc_core::Fact`].
 
+pub mod bench;
 mod chat;
 mod doctor;
+mod embed;
 mod gguf;
 mod hub;
 mod links;
 mod models;
 mod pull;
+mod residency;
 pub mod schema;
 pub mod target;
 
+pub use bench::{bench, BenchArgs, BenchPoint, BenchReport, BenchRun, Stat};
 pub use chat::{chat, ChatArgs, ChatResult};
 pub use doctor::{doctor, DoctorArgs, DoctorReport};
+pub use embed::{embed, EmbedArgs, EmbedResult};
 pub use gguf::{fit, info, FitArgs, FitResult, InfoArgs, InfoResult};
 pub use hub::{files, search, FileRow, FilesArgs, FilesResult, SearchArgs};
 pub use links::{links, Links, LinksArgs};
 pub use models::{models, ModelsArgs};
 pub use pull::{pull, Checksum, PullArgs, PullResult, PulledFile};
+pub use residency::{load, pin, unload, unpin, LoadArgs, LoadResult, ModelArgs, PinResult, UnloadResult};
 pub use tokio_util::sync::CancellationToken;
 
 use async_trait::async_trait;
@@ -91,6 +97,9 @@ pub enum Progress {
     Chat { event: Event },
     /// Übertragene Bytes, z. B. beim Herunterladen.
     Bytes { done: u64, total: Fact<u64>, note: Option<String> },
+    /// Stand einer Bench: Lauf `run` von `runs` bei Kontextlänge `context`
+    /// (`run` 0 ist der Aufwärmlauf); `step` von `steps` über alle Läufe.
+    Bench { context: u32, run: u32, runs: u32, step: u32, steps: u32, note: String },
 }
 
 /// Was ein Befehl bewirken kann. Grundlage für Freigaberegeln.
@@ -240,12 +249,18 @@ impl Registry {
         r.add(Box::new(links::Cmd));
         r.add(Box::new(doctor::Cmd));
         r.add(Box::new(models::Cmd));
+        r.add(Box::new(embed::Cmd));
         r.add(Box::new(hub::SearchCmd));
         r.add(Box::new(hub::FilesCmd));
         r.add(Box::new(gguf::InfoCmd));
         r.add(Box::new(gguf::FitCmd));
         r.add(Box::new(pull::PullCmd));
         r.add(Box::new(chat::Cmd));
+        r.add(Box::new(residency::LoadCmd));
+        r.add(Box::new(residency::UnloadCmd));
+        r.add(Box::new(residency::PinCmd));
+        r.add(Box::new(residency::UnpinCmd));
+        r.add(Box::new(bench::Cmd));
         r
     }
 
@@ -368,6 +383,15 @@ mod tests {
         let r = Registry::with_defaults().batch(&steps, &ctx()).await;
         assert_eq!(r.results.len(), 1);
         assert_eq!(r.failed.unwrap().index, 1);
+    }
+
+    #[tokio::test]
+    async fn bench_rejects_zero_context_before_loading() {
+        let e = Registry::with_defaults()
+            .run("bench.run", json!({"model": "gibt-es-nicht", "contexts": [0]}), &ctx())
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::InvalidArgs);
     }
 
     #[tokio::test]

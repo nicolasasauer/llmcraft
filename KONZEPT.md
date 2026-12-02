@@ -131,6 +131,7 @@ llmcraft/
 │  ├─ llmc-hub         Hugging-Face-Suche, Downloads, Prüfsummen, Hardware-Fit
 │  ├─ llmc-rag         Parser, Chunking, Embeddings, Vektorindex
 │  ├─ llmc-mcp         MCP-Client (Tools) und MCP-Server (Steuerung)
+│  ├─ llmc-agent       Agent-Schleife: Tool-Aufrufe, Freigaben, Kontext-Budget (siehe 7.7)
 │  ├─ llmc-server      OpenAI-kompatibler HTTP-Server
 │  ├─ llmc-commands    Befehlsregister: jede Aktion ist ein Befehl (UI, CLI, JSON, MCP)
 │  ├─ llmc-ui          native Oberfläche (gemeinsamer UI-Stack der Suite)
@@ -262,6 +263,30 @@ Recherche
 ```
 
 Ein fehlendes Backend ist kein Abbruchgrund; der Rest funktioniert weiter.
+
+### 7.7 Agenten: schlanke Schleife innen, Orchestrierung außen
+
+**Entscheidung:** LLM Craft bekommt kein eigenes Agent-Framework. Es bekommt eine **schlanke Agent-Schleife** als eigene Crate (`llmc-agent`, zusammen mit dem MCP-Client in `llmc-mcp`). Orchestrierung über mehrere Apps, lange Workflows und mehrere Agenten bleiben **außerhalb** von LLM Craft.
+
+**Innen, in `llmc-agent`**, ohne Abhängigkeit zur Oberfläche, damit App, CLI (`run --tools`), Befehlsregister und `serve` denselben Code nutzen:
+
+- **Tool-Aufrufe erzwingen:** Kleine Modelle rufen Tools unzuverlässig auf. Wo das Backend es kann (llama.cpp), wird der Tool-Aufruf per Grammatik oder JSON-Schema festgelegt. Kann ein Backend das nicht, wird die Option mit Grund abgelehnt, nicht still ignoriert.
+- **Kontext-Budget:** Tool-Beschreibungen kosten Kontext. Die Schleife kennt Kontextlänge und VRAM (7.4) und kürzt die Tool-Liste oder warnt vor dem Start, wenn sie nicht passt.
+- **Freigaben:** Die Regeln aus 5.6 (lesen ohne Nachfrage, schreiben und löschen nur nach Bestätigung) gelten hier, für UI, CLI und MCP gleich.
+- **Sichtbare Schritte:** Das `Event`-Enum in `llmc-core` bekommt `ToolCall`, `ToolResult` und `ApprovalNeeded`. Tool-Schritte erscheinen damit in der Phasenleiste und in `run --json` wie alle anderen Ereignisse.
+- **Eignung messen:** Das Eval-Set „kann zuverlässig Tools aufrufen“ (5.6, 5.4) läuft über dieselbe Schleife.
+- Ein Agent-Lauf ist ein **Befehl** im Befehlsregister und damit auch per MCP erreichbar.
+
+**Außen:** Craft Anything, Claude Code, Aider, Codex CLI und andere Agenten nutzen LLM Craft als lokales Modell. Dafür braucht es von LLM Craft nur zwei Dinge: den OpenAI-kompatiblen Endpunkt **mit Tool-Calls** (5.7) und den MCP-Server (7.5). Ein zweites Orchestrierungs-Framework in LLM Craft würde Craft Anything doppelt bauen.
+
+**Keine fremden Agent-Frameworks als Abhängigkeit.** Die Schleife ist klein. Ein fremdes Framework würde genau das verdecken, was LLM Craft sichtbar machen will: Phasen, `Fact`-Werte und Ablehnungen mit Grund.
+
+**Reihenfolge:**
+
+1. Tool-Typen in `llmc-core` (Tools in `ChatRequest`, neue Events). Danach die Backends `llamacpp`, `ollama` und `lmstudio` für Tool-Calls im OpenAI-Format anpassen.
+2. `llmc-mcp` als Client für die Crafts.
+3. `llmc-agent` mit Schleife, Freigaberegeln und optional erzwungener Grammatik.
+4. `serve`, damit externe Agenten LLM Craft als lokales Modell nutzen können.
 
 ## 8. Oberfläche
 

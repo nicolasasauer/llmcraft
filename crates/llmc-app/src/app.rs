@@ -1,0 +1,251 @@
+//! Das Fenster: Optionsleiste mit den Bereichen, der Körper des gewählten
+//! Bereichs und die Statusleiste mit Grafikspeicher und Backends.
+
+use crate::library::Library;
+use crate::state::{Loadable, Shared};
+use crate::system::System;
+use crate::workbench::Workbench;
+use craft::ui::buttons::Button;
+use craft::ui::choice::Segmented;
+use craft::ui::contract::{Bind, Entry, Props as _, Show as _};
+use craft::ui::display::{Badge, Progress, Text};
+use craft::ui::runtime::env::{RootEnv, WindowKey};
+use craft::ui::runtime::frame::FrameInput;
+use craft::ui::shell::app::ShellApp;
+use craft::ui::shell::embed::CloseDecision;
+use craft::ui::shell::AppShell;
+use egui::{Context, Ui};
+use llmc_core::human_bytes;
+use llmc_engine::{BackendHealth, Engine, ListResult};
+use llmc_hw::{GpuReport, Memory};
+use std::sync::Arc;
+use std::time::Duration;
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum View {
+    #[default]
+    Library,
+    Workbench,
+    System,
+}
+
+/// Hardware-Stand, alle zwei Sekunden neu gelesen.
+#[derive(Clone)]
+pub struct Hardware {
+    pub gpus: GpuReport,
+    pub memory: Memory,
+}
+
+/// Was alle Bereiche teilen.
+#[derive(Clone)]
+pub struct Core {
+    pub ctx: Context,
+    pub rt: Arc<tokio::runtime::Runtime>,
+    pub engine: Arc<Engine>,
+    pub hub: llmc_hub::Hub,
+    pub models: Shared<Loadable<ListResult>>,
+    pub health: Shared<Loadable<Vec<BackendHealth>>>,
+    pub hw: Shared<Option<Hardware>>,
+}
+
+impl Core {
+    /// Liest die Modelle aller Backends neu.
+    pub fn refresh_models(&self) {
+        let (engine, models, ctx) = (self.engine.clone(), self.models.clone(), self.ctx.clone());
+        if self.models.lock().is_loading() {
+            return;
+        }
+        models.set(Loadable::Loading);
+        self.rt.spawn(async move {
+            let list = engine.list().await;
+            models.set(Loadable::Ready(list));
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn refresh_health(&self) {
+        let (engine, health, ctx) = (self.engine.clone(), self.health.clone(), self.ctx.clone());
+        health.set(Loadable::Loading);
+        self.rt.spawn(async move {
+            let h = engine.health().await;
+            health.set(Loadable::Ready(h));
+            ctx.request_repaint();
+        });
+    }
+}
+
+pub struct App {
+    core: Core,
+    env: RootEnv,
+    view: View,
+    library: Library,
+    workbench: Workbench,
+    system: System,
+}
+
+impl App {
+    pub fn new(ctx: Context) -> Self {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .enable_all()
+                .thread_name("llmcraft-bg")
+                .build()
+                .expect("Tokio-Laufzeit"),
+        );
+        let core = Core {
+            ctx: ctx.clone(),
+            rt,
+            engine: Arc::new(Engine::with_defaults()),
+            hub: llmc_hub::Hub::new(),
+            models: Shared::default(),
+            health: Shared::default(),
+            hw: Shared::default(),
+        };
+        core.refresh_models();
+        core.refresh_health();
+        spawn_hardware_watch(core.hw.clone(), ctx);
+
+        let mut env = RootEnv::default();
+        env.mode = craft::theme::ModeChoice::System;
+        App {
+            library: Library::new(core.clone()),
+            workbench: Workbench::new(core.clone()),
+            system: System::new(core.clone()),
+            core,
+            env,
+            view: View::default(),
+        }
+    }
+
+    fn options_bar(&mut self, ui: &mut Ui) {
+        let entries =
+            [Entry::new(View::Library, "Bibliothek"), Entry::new(View::Workbench, "Chat"), Entry::new(View::System, "System")];
+        ui.horizontal(|ui| {
+            Segmented::new("Bereich", Bind::bound(&mut self.view), &entries).show(ui);
+            ui.add_space(12.0);
+            if self.view == View::Workbench {
+                self.workbench.model_picker(ui);
+            }
+        });
+        // Ein Modell aus der Bibliothek im Chat öffnen.
+        if let Some(model) = self.library.take_open_in_chat() {
+            self.workbench.select_model(model);
+            self.view = View::Workbench;
+        }
+    }
+
+    fn status_bar(&mut self, ui: &mut Ui) {
+        ui.horizontal_centered(|ui| {
+            let hw = self.core.hw.get();
+            match hw.as_ref().and_then(|h| h.gpus.primary().cloned()) {
+                Some(g) => {
+                    let total = g.vram_total_bytes.get().copied();
+                    let used = g.vram_used_bytes.get().copied();
+                    Text::new(format!("{}:", g.name)).show(ui);
+                    if let (Some(t), Some(u)) = (total, used) {
+                        ui.allocate_ui(egui::vec2(120.0, 14.0), |ui| {
+                            Progress::new((u as f32 / t.max(1) as f32).clamp(0.0, 1.0)).show(ui);
+                        });
+                        Text::new(format!("{} von {} VRAM", human_bytes(u), human_bytes(t))).show(ui);
+                    } else {
+                        Text::new(g.vram_used_bytes.explain(|b| human_bytes(*b))).show(ui);
+                    }
+                    // Stiller Überlauf in den System-RAM.
+                    if let (Some(&shared), Some(t)) = (g.shared_used_bytes.get(), total) {
+                        if shared >= 1 << 30 && t >= 2 << 30 {
+                            Badge::new(format!("{} im System-RAM", human_bytes(shared)))
+                                .variant(crate::app::soft(craft::theme::variant::Tone::Warn))
+                                .tooltip("Reicht der Grafikspeicher nicht, legt der Treiber den Rest im Arbeitsspeicher ab. Ein Modell dort ist deutlich langsamer.")
+                                .show(ui);
+                        }
+                    }
+                }
+                None => {
+                    Text::new("GPU wird gelesen …").show(ui);
+                }
+            }
+            if let Some(h) = hw.as_ref() {
+                ui.add_space(12.0);
+                Text::new(format!("RAM: {} frei", h.memory.available_bytes.show(|b| human_bytes(*b)))).show(ui);
+            }
+            ui.add_space(12.0);
+            if let Some(list) = self.core.health.lock().ready() {
+                for b in list {
+                    let tone = if b.reachable { craft::theme::variant::Tone::Good } else { craft::theme::variant::Tone::Neutral };
+                    let tip = b.message.clone().unwrap_or_default();
+                    Badge::new(b.backend).variant(crate::app::soft(tone)).tooltip(tip).show(ui);
+                }
+            }
+        });
+    }
+
+    fn body(&mut self, ui: &mut Ui) {
+        match self.view {
+            View::Library => self.library.ui(ui),
+            View::Workbench => self.workbench.ui(ui),
+            View::System => self.system.ui(ui),
+        }
+    }
+}
+
+/// Liest GPU und RAM alle zwei Sekunden in einem eigenen Thread.
+fn spawn_hardware_watch(hw: Shared<Option<Hardware>>, ctx: Context) {
+    std::thread::Builder::new()
+        .name("llmcraft-hw".into())
+        .spawn(move || loop {
+            hw.set(Some(Hardware { gpus: llmc_hw::gpus(), memory: llmc_hw::memory() }));
+            ctx.request_repaint();
+            std::thread::sleep(Duration::from_secs(2));
+        })
+        .expect("Hardware-Thread");
+}
+
+impl ShellApp for App {
+    fn frame_input(&mut self) -> FrameInput {
+        FrameInput::new(self.env.clone())
+    }
+
+    fn ui(&mut self, ui: &mut Ui) {
+        AppShell::new(WindowKey::main())
+            .options_bar(true, |_| None, |ui, _, app: &mut App| app.options_bar(ui))
+            .status(true, |_| None, |ui, _, app: &mut App| app.status_bar(ui))
+            .body(|ui, _, app: &mut App| app.body(ui))
+            .show(ui, self);
+    }
+
+    fn close_requested(&mut self) -> CloseDecision {
+        // Gestartete llama-server-Prozesse beenden.
+        let engine = self.core.engine.clone();
+        self.core.rt.block_on(async move { engine.shutdown().await });
+        CloseDecision::Close
+    }
+}
+
+/// Eine Listenzeile: links der Inhalt, rechts die Aktionen. Ohne
+/// Rechts-nach-links-Layout, das die Craft-Knöpfe nicht treffen lässt.
+pub fn row(ui: &mut Ui, actions_w: f32, left: impl FnOnce(&mut Ui), right: impl FnOnce(&mut Ui)) {
+    ui.horizontal(|ui| {
+        let w = (ui.available_width() - actions_w).max(80.0);
+        ui.allocate_ui_with_layout(egui::vec2(w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+            ui.set_min_width(w);
+            left(ui);
+        });
+        right(ui);
+    });
+}
+
+/// Ein Badge-Ton: weiche Fläche in der Farbe des Tons.
+pub fn soft(tone: craft::theme::variant::Tone) -> craft::theme::variant::Variant {
+    craft::theme::variant::Variant::look(craft::theme::variant::Emphasis::Soft, tone)
+}
+
+/// Ein Knopf, der `true` liefert, wenn er geklickt wurde.
+pub fn button(ui: &mut Ui, label: &str) -> bool {
+    Button::new(label.to_string()).show(ui).clicks > 0
+}
+
+/// Wie [`button`], hervorgehoben.
+pub fn primary(ui: &mut Ui, label: &str, enabled: bool) -> bool {
+    Button::new(label.to_string()).variant(craft::theme::variant::Variant::PRIMARY).enabled(enabled).show(ui).clicks > 0
+}

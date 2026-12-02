@@ -64,38 +64,9 @@ impl Resolved {
 
 const BACKENDS: [&str; 3] = ["llamacpp/", "ollama/", "lmstudio/"];
 
-/// Wählt aus den Varianten eines Repos: genaue Datei, gewünschte
-/// Quantisierung oder Q4_K_M, sonst die größte Variante darunter.
+/// Siehe [`llmc_hub::pick_variant`].
 pub fn pick_variant(variants: &[Variant], quant: Option<&str>, file: Option<&str>) -> Result<Variant> {
-    let models: Vec<&Variant> = variants.iter().filter(|v| v.auxiliary.is_none()).collect();
-    if models.is_empty() {
-        bail!("das Repo enthält keine GGUF-Modelldateien");
-    }
-    if let Some(f) = file {
-        return models
-            .iter()
-            .find(|v| v.files.iter().any(|x| x.path == f || x.path.rsplit('/').next() == Some(f)))
-            .map(|v| (*v).clone())
-            .ok_or_else(|| anyhow!("Datei {f:?} nicht im Repo – `llmcraft-cli files {}` zeigt alle", variants[0].repo));
-    }
-    let want = quant.unwrap_or("Q4_K_M").to_ascii_uppercase();
-    if let Some(v) = models.iter().find(|v| v.quant.as_deref().map(str::to_ascii_uppercase).as_deref() == Some(&want)) {
-        return Ok((*v).clone());
-    }
-    if quant.is_some() {
-        let have: Vec<String> = models.iter().filter_map(|v| v.quant.clone()).collect();
-        bail!("keine Variante {want} im Repo; vorhanden: {}", have.join(", "));
-    }
-    // Ohne Q4_K_M: die größte Variante, die nicht größer ist als ein Q4_K_M wäre
-    // (≈ 60 % von Q8_0), sonst die kleinste.
-    let q8 = models.iter().find(|v| v.quant.as_deref() == Some("Q8_0")).map(|v| v.total_size());
-    let limit = q8.map(|s| s * 6 / 10);
-    let pick = match limit {
-        Some(l) => models.iter().filter(|v| v.total_size() <= l).max_by_key(|v| v.total_size()),
-        None => None,
-    }
-    .or_else(|| models.iter().min_by_key(|v| v.total_size()));
-    Ok((*pick.unwrap()).clone())
+    llmc_hub::pick_variant(variants, quant, file).map_err(|e| anyhow!(e))
 }
 
 pub async fn resolve(t: &TargetArgs) -> Result<Resolved> {

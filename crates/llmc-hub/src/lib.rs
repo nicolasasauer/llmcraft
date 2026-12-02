@@ -286,6 +286,59 @@ impl Default for Hub {
     }
 }
 
+/// Wählt aus den Varianten eines Repos: genaue Datei, gewünschte
+/// Quantisierung oder Q4_K_M, sonst die größte Variante unter Q4_K_M-Größe.
+pub fn pick_variant(variants: &[Variant], quant: Option<&str>, file: Option<&str>) -> std::result::Result<Variant, String> {
+    let models: Vec<&Variant> = variants.iter().filter(|v| v.auxiliary.is_none()).collect();
+    if models.is_empty() {
+        return Err("das Repo enthält keine GGUF-Modelldateien".into());
+    }
+    if let Some(f) = file {
+        return models
+            .iter()
+            .find(|v| v.files.iter().any(|x| x.path == f || x.path.rsplit('/').next() == Some(f)))
+            .map(|v| (*v).clone())
+            .ok_or_else(|| format!("Datei {f:?} nicht im Repo"));
+    }
+    let want = quant.unwrap_or("Q4_K_M").to_ascii_uppercase();
+    if let Some(v) = models.iter().find(|v| v.quant.as_deref().map(str::to_ascii_uppercase).as_deref() == Some(&want)) {
+        return Ok((*v).clone());
+    }
+    if quant.is_some() {
+        let have: Vec<String> = models.iter().filter_map(|v| v.quant.clone()).collect();
+        return Err(format!("keine Variante {want} im Repo; vorhanden: {}", have.join(", ")));
+    }
+    // Ohne Q4_K_M: die größte Variante, die nicht größer ist als ein Q4_K_M wäre
+    // (≈ 60 % von Q8_0), sonst die kleinste.
+    let limit = models.iter().find(|v| v.quant.as_deref() == Some("Q8_0")).map(|v| v.total_size() * 6 / 10);
+    let pick = limit
+        .and_then(|l| models.iter().filter(|v| v.total_size() <= l).max_by_key(|v| v.total_size()))
+        .or_else(|| models.iter().min_by_key(|v| v.total_size()));
+    Ok((*pick.expect("nicht leer")).clone())
+}
+
+/// Wohin eine Datei eines Repos geladen wird:
+/// `<Modellordner>/huggingface/<besitzer>/<repo>/<dateiname>`.
+/// Nur der Dateiname wird übernommen, ohne Verzeichnisse und Tricks wie `..`.
+pub fn local_path(repo: &str, file_path: &str) -> std::result::Result<PathBuf, String> {
+    validate_repo(repo).map_err(|e| e.to_string())?;
+    let name = file_path.rsplit('/').next().unwrap_or(file_path);
+    if name.is_empty() || name.starts_with('.') || name.contains('\\') || name.contains(':') {
+        return Err(format!("unsicherer Dateiname im Repo: {file_path:?}"));
+    }
+    let (owner, repo_name) = repo.split_once('/').expect("geprüft");
+    Ok(llmc_core::paths::models_dir().join("huggingface").join(owner).join(repo_name).join(name))
+}
+
+/// Modell-ID einer geladenen Datei (ohne `.gguf` und ohne Teilnummer).
+pub fn model_id(path: &Path) -> String {
+    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    match stem.rsplit_once("-00001-of-") {
+        Some((base, _)) => base.to_string(),
+        None => stem,
+    }
+}
+
 pub fn resolve_url(repo: &str, path: &str) -> String {
     format!("{BASE}/{repo}/resolve/main/{path}")
 }
@@ -401,6 +454,21 @@ mod tests {
         assert_eq!(v[1].total_size(), 15);
         assert!(v[1].files[0].path.contains("00001"));
         assert!(v[2].auxiliary.is_some() && v[3].auxiliary.is_some());
+    }
+
+    #[test]
+    fn local_paths_are_sanitized() {
+        assert!(local_path("a/b", "Q8_0/model-Q8_0.gguf").unwrap().ends_with("model-Q8_0.gguf"));
+        assert!(local_path("a/b", "../..").is_err());
+        assert!(local_path("a/b", "x/.hidden.gguf").is_err());
+        assert!(local_path("a/b", "C:evil.gguf").is_err());
+        assert!(local_path("../x", "m.gguf").is_err());
+    }
+
+    #[test]
+    fn model_id_drops_part_numbers() {
+        assert_eq!(model_id(Path::new("x/m-Q8_0-00001-of-00002.gguf")), "m-Q8_0");
+        assert_eq!(model_id(Path::new("x/m-Q4_K_M.gguf")), "m-Q4_K_M");
     }
 
     #[test]

@@ -4,6 +4,7 @@ description = "llmcraft-cli: lokale Sprachmodelle finden, prüfen, laden und aus
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+repository.workspace = true
 
 [[bin]]
 name = "llmcraft-cli"
@@ -23,3 +24,6 @@ futures-util.workspace = true
 reqwest.workspace = true
 clap.workspace = true
 indicatif.workspace = true
+
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+dirs.workspace = true

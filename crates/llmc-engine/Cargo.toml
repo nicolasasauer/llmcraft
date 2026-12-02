@@ -4,6 +4,7 @@ description = "Inferenz-Backends hinter einer gemeinsamen Schnittstelle (llama.c
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+repository.workspace = true
 
 [dependencies]
 llmc-core.workspace = true

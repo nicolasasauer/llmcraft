@@ -5,6 +5,7 @@
 
 mod doctor;
 mod hub;
+mod launch;
 mod models;
 mod run;
 mod target;
@@ -80,6 +81,22 @@ enum Cmd {
 
     /// Chattet mit einem Modell (ohne --prompt: interaktiv)
     Run(run::RunArgs),
+
+    /// Startet die Desktop-App
+    Ui,
+
+    /// Legt Verknüpfungen für die Desktop-App an (Desktop und Startmenü)
+    InstallShortcut {
+        /// Verknüpfungen entfernen statt anlegen
+        #[arg(long)]
+        remove: bool,
+        /// Keine Verknüpfung auf dem Desktop
+        #[arg(long)]
+        no_desktop: bool,
+        /// Kein Eintrag im Startmenü
+        #[arg(long)]
+        no_start_menu: bool,
+    },
 }
 
 #[tokio::main]
@@ -94,6 +111,10 @@ async fn main() {
         Cmd::Info { target } => target::info(&target, cli.json).await,
         Cmd::Fit { target, fit } => target::fit(&target, &fit, cli.json).await,
         Cmd::Run(args) => run::run(args, cli.json).await,
+        Cmd::Ui => launch::run_ui(cli.json),
+        Cmd::InstallShortcut { remove, no_desktop, no_start_menu } => {
+            launch::install_shortcut(remove, !no_desktop, !no_start_menu, cli.json)
+        }
     };
     match result {
         Ok(code) => std::process::exit(code),

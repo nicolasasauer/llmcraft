@@ -2,16 +2,43 @@
 
 Werkstatt für lokale Sprachmodelle: Modelle finden, prüfen, laden und ausführen, ohne dass etwas den Rechner verlässt. Das Konzept steht in [KONZEPT.md](KONZEPT.md).
 
-Stand: **MVP 0.1, nur Kommandozeile** (`llmcraft-cli`). Die Desktop-Oberfläche folgt.
+Stand: **MVP 0.1** mit Kommandozeile (`llmcraft-cli`) und erster Desktop-App (`llmcraft`).
 
 ## Bauen
 
-Rust 1.85 oder neuer:
+Rust 1.95 oder neuer (wie die Craft-Suite):
 
 ```powershell
 cargo build --release
 .\target\release\llmcraft-cli.exe doctor
+.\target\release\llmcraft-cli.exe ui
 ```
+
+Der erste Build dauert länger, weil die Desktop-App das Craft-Framework aus
+[storytold/craft-libs](https://github.com/storytold/craft-libs) mitbaut.
+
+## Desktop-App
+
+`llmcraft` ist auf dem Craft-Framework gebaut wie DeckCraft und die übrigen Crafts (egui, `ShellApp`, `AppShell`):
+
+- **Bibliothek:** Modelle aller Backends, Suche auf Hugging Face, Dateien eines Repos mit Hardware-Ampel je Quantisierung und Kontextlänge, Download mit Fortschritt.
+- **Chat:** Verlauf, Phasen des Sendevorgangs, Denkschritte (live, danach eingeklappt), Messwerte; rechts Einstellungen für System-Prompt, Temperatur, Kontext, GPU und Denkschritte.
+- **System:** Backends, GPUs, Arbeitsspeicher und Ordner, wie `doctor`.
+- **Statusleiste:** VRAM der Inferenz-GPU, Warnung, wenn der Treiber Grafikspeicher in den System-RAM auslagert, und der Zustand der Backends.
+
+Starten:
+
+```powershell
+llmcraft-cli ui
+```
+
+Verknüpfung auf dem Desktop und im Startmenü (unter Linux ein `.desktop`-Eintrag):
+
+```powershell
+llmcraft-cli install-shortcut
+```
+
+`--no-desktop`, `--no-start-menu` und `--remove` steuern, was angelegt oder entfernt wird. Die Verknüpfung zeigt auf die `llmcraft.exe` neben der CLI, also am besten einen Release-Build nehmen.
 
 ## Befehle
 
@@ -25,6 +52,8 @@ cargo build --release
 | `fit <ziel> [--ctx N] [--kv f16\|q8_0\|q4_0]` | passt das Modell in den Grafikspeicher? |
 | `pull <besitzer/repo> [--quant Q4_K_M]` | herunterladen, fortsetzbar, mit SHA-256-Prüfung |
 | `run <modell> [-p "Frage"]` | chatten; ohne `-p` interaktiv |
+| `ui` | startet die Desktop-App |
+| `install-shortcut` | Verknüpfungen für die Desktop-App anlegen oder entfernen |
 
 `<ziel>` ist eine GGUF-Datei, ein lokales Modell (`llamacpp/name`) oder ein Hugging-Face-Repo. Jeder Befehl antwortet mit `--json` maschinenlesbar, `run --json` gibt ein Ereignis pro Zeile aus.
 
@@ -63,6 +92,7 @@ llama.cpp läuft im MVP als Unterprozess (`llama-server`) und ist noch nicht ein
 | `llmc-hub` | Hugging Face: Suche, Dateiliste, Kopf per Range, fortsetzbarer Download |
 | `llmc-engine` | Backends `llamacpp`, `ollama`, `lmstudio` hinter einem Trait, Herzschlag bei Stille |
 | `llmc-cli` | `llmcraft-cli` |
+| `llmc-app` | `llmcraft`, die Desktop-App auf dem Craft-Framework |
 
 ## Grundsätze
 

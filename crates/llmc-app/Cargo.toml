@@ -1,0 +1,26 @@
+[package]
+name = "llmc-app"
+description = "LLM Craft: die Desktop-App"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "llmcraft"
+path = "src/main.rs"
+
+[dependencies]
+llmc-core.workspace = true
+llmc-gguf.workspace = true
+llmc-hw.workspace = true
+llmc-hub.workspace = true
+llmc-engine.workspace = true
+tokio.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+craft = { git = "https://github.com/storytold/craft-libs", rev = "82ae5969349f2f70175011e01983eea32e4ae905", features = ["ui-app", "window"] }
+egui = { version = "0.37", default-features = false }
+eframe = { version = "0.37", default-features = false, features = ["default_fonts", "wgpu", "accesskit", "clipboard", "links", "wayland", "x11"] }
+web-time = "1.1"

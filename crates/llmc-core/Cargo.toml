@@ -4,9 +4,11 @@ description = "Gemeinsames Datenmodell von LLM Craft: Fact, Ereignisse, Anfragen
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+repository.workspace = true
 
 [dependencies]
 serde.workspace = true
-serde_json.workspace = true
-thiserror.workspace = true
 dirs.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

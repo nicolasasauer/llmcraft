@@ -4,7 +4,7 @@ use crate::target::{estimate, hw_snapshot, pick_variant, verdict_colored, FitArg
 use crate::ui;
 use anyhow::{bail, Context, Result};
 use indicatif::{ProgressBar, ProgressStyle};
-use llmc_core::{human_bytes, paths};
+use llmc_core::human_bytes;
 use llmc_hub::Hub;
 use llmc_hw::{FitReport, Verdict};
 use serde::Serialize;
@@ -118,15 +118,6 @@ pub async fn files(repo: &str, fit: &FitArgs, json: bool) -> Result<i32> {
     Ok(0)
 }
 
-/// Nur der Dateiname, ohne Verzeichnisse und ohne Tricks wie `..`.
-fn safe_file_name(path: &str) -> Result<String> {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    if name.is_empty() || name.starts_with('.') || name.contains('\\') || name.contains(':') {
-        bail!("unsicherer Dateiname im Repo: {path:?}");
-    }
-    Ok(name.to_string())
-}
-
 #[derive(Serialize)]
 struct PullJson {
     model: String,
@@ -160,10 +151,9 @@ pub async fn pull(repo: &str, quant: Option<String>, file: Option<String>, force
         bail!("das Modell passt weder in Grafik- noch Arbeitsspeicher; mit --force trotzdem laden");
     }
 
-    let dir = paths::models_dir().join("huggingface").join(repo.replace('/', std::path::MAIN_SEPARATOR_STR));
     let mut done = Vec::new();
     for f in &variant.files {
-        let dest = dir.join(safe_file_name(&f.path)?);
+        let dest = llmc_hub::local_path(repo, &f.path).map_err(anyhow::Error::msg)?;
         let pb = if json { ProgressBar::hidden() } else { ProgressBar::new(f.size) };
         pb.set_style(
             ProgressStyle::with_template("{msg:30!} {bar:30} {bytes}/{total_bytes} {bytes_per_sec} · noch {eta}")
@@ -179,12 +169,7 @@ pub async fn pull(repo: &str, quant: Option<String>, file: Option<String>, force
         done.push(path);
     }
 
-    let stem = done[0].file_stem().unwrap().to_string_lossy().into_owned();
-    let id = match stem.rsplit_once("-00001-of-") {
-        Some((base, _)) => base.to_string(),
-        None => stem,
-    };
-    let model = format!("llamacpp/{id}");
+    let model = format!("llamacpp/{}", llmc_hub::model_id(&done[0]));
     if json {
         ui::print_json(&PullJson { model, files: done, fit: report })?;
     } else {
@@ -193,17 +178,4 @@ pub async fn pull(repo: &str, quant: Option<String>, file: Option<String>, force
         println!("{}", ui::dim(&format!("Starten mit: llmcraft-cli run {model}")));
     }
     Ok(0)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::safe_file_name;
-
-    #[test]
-    fn file_names_are_sanitized() {
-        assert_eq!(safe_file_name("Q8_0/model-Q8_0.gguf").unwrap(), "model-Q8_0.gguf");
-        assert!(safe_file_name("../..").is_err());
-        assert!(safe_file_name("x/.hidden.gguf").is_err());
-        assert!(safe_file_name("C:evil.gguf").is_err());
-    }
 }

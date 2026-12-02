@@ -53,6 +53,7 @@ llmcraft-cli install-shortcut
 | `pull <besitzer/repo> [--quant Q4_K_M]` | herunterladen, fortsetzbar, mit SHA-256-Prüfung |
 | `run <modell> [-p "Frage"]` | chatten; ohne `-p` interaktiv |
 | `serve [--port 11500]` | OpenAI-kompatibler API-Server für andere Crafts und Werkzeuge |
+| `monitor [--record datei.jsonl]` | Auslastung von CPU, RAM und GPU laufend, dazu die Prozesse, die am meisten brauchen (Inferenz-Dienste immer); `--record` hängt jede Messung als JSON-Zeile an |
 | `ui` | startet die Desktop-App |
 | `install-shortcut` | Verknüpfungen für die Desktop-App anlegen oder entfernen |
 

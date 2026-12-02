@@ -7,6 +7,7 @@ mod doctor;
 mod hub;
 mod launch;
 mod models;
+mod monitor;
 mod run;
 mod serve;
 mod target;
@@ -86,6 +87,9 @@ enum Cmd {
     /// Startet einen OpenAI-kompatiblen API-Server (nur localhost, außer mit Token)
     Serve(serve::ServeArgs),
 
+    /// Zeigt laufend die Auslastung von CPU, RAM und GPU und wer sie verursacht
+    Monitor(monitor::MonitorArgs),
+
     /// Startet die Desktop-App
     Ui,
 
@@ -116,6 +120,7 @@ async fn main() {
         Cmd::Fit { target, fit } => target::fit(&target, &fit, cli.json).await,
         Cmd::Run(args) => run::run(args, cli.json).await,
         Cmd::Serve(args) => serve::run(args, cli.json).await,
+        Cmd::Monitor(args) => monitor::run(args, cli.json),
         Cmd::Ui => launch::run_ui(cli.json),
         Cmd::InstallShortcut { remove, no_desktop, no_start_menu } => {
             launch::install_shortcut(remove, !no_desktop, !no_start_menu, cli.json)

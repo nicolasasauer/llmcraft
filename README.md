@@ -52,6 +52,7 @@ llmcraft-cli install-shortcut
 | `fit <ziel> [--ctx N] [--kv f16\|q8_0\|q4_0]` | passt das Modell in den Grafikspeicher? |
 | `pull <besitzer/repo> [--quant Q4_K_M]` | herunterladen, fortsetzbar, mit SHA-256-Prüfung |
 | `run <modell> [-p "Frage"]` | chatten; ohne `-p` interaktiv |
+| `bench <modell> --ctx 2048,8192 [--gen 128] [--reps 3]` | misst Prompt-Verarbeitung und Generierung (Tokens/s) und die Zeit bis zum ersten Token je Kontextlänge, mit Median und Streuung |
 | `serve [--port 11500]` | OpenAI-kompatibler API-Server für andere Crafts und Werkzeuge |
 | `monitor [--record datei.jsonl]` | Auslastung von CPU, RAM und GPU laufend, dazu die Prozesse, die am meisten brauchen (Inferenz-Dienste immer); `--record` hängt jede Messung als JSON-Zeile an |
 | `ui` | startet die Desktop-App |
@@ -60,6 +61,14 @@ llmcraft-cli install-shortcut
 `<ziel>` ist eine GGUF-Datei, ein lokales Modell (`llmcraft/name`) oder ein Hugging-Face-Repo. Jeder Befehl antwortet mit `--json` maschinenlesbar, `run --json` gibt ein Ereignis pro Zeile aus.
 
 Bei `run` geht die Antwort nach stdout. Phasen, Denkschritte und Messwerte gehen nach stderr, damit sich die Antwort sauber weiterleiten lässt.
+
+### Bench
+
+```powershell
+llmcraft-cli bench ollama/qwen3:8b --ctx 2048,8192 --gen 128 --reps 3
+```
+
+Gemessen wird über dieselbe Schnittstelle wie beim Chatten, also für jedes Backend gleich. Je Kontextlänge lädt zuerst ein Aufwärmlauf das Modell (zählt nicht) und misst, wie viele Tokens ein Füllwort ergibt. Danach füllt jeder Lauf den Kontext zu gut zwei Dritteln mit einem Prompt und lässt `--gen` Tokens erzeugen. Jeder Prompt beginnt anders, damit kein Prompt-Cache greift; bei der eigenen Engine kommen nur die ersten Tokens der Chat-Vorlage aus dem Cache, das steht als Hinweis unter der Tabelle. Die Tabelle zeigt den Median über die Läufe und die relative Standardabweichung, `--json` alle Einzelläufe mit Median, Min, Max und Standardabweichung. Was ein Backend nicht meldet, bleibt `—` mit Grund. Kontext 0, eine Länge über der Trainingslänge des Modells oder zu wenig Platz neben `--gen` werden mit Grund abgelehnt. LM Studio nimmt die Kontextlänge nur beim Laden an und lehnt eine Bench deshalb ab. Diagramme in der App folgen später.
 
 ## Eigene Inferenz-Engine
 
@@ -97,7 +106,7 @@ Noch nicht dabei: Rechnen auf der GPU. Bis dahin kann ein vorhandener `llama-ser
 | `batch` | mehrere Befehle nacheinander, Halt beim ersten Fehler |
 | `chat` | ein lokales Modell antworten lassen (Kurzform für `chat.send`) |
 
-Befehle bisher: `app.links`, `app.doctor`, `models.list`, `hub.search`, `chat.send`. Sie liegen im Crate `llmc-commands` und lassen sich auch direkt aus Rust aufrufen (typisierte Funktionen wie `llmc_commands::chat`).
+Befehle bisher: `app.links`, `app.doctor`, `models.list`, `hub.search`, `chat.send`, `bench.run`. Sie liegen im Crate `llmc-commands` und lassen sich auch direkt aus Rust aufrufen (typisierte Funktionen wie `llmc_commands::chat`).
 
 Einbinden, z. B. in Claude Code:
 

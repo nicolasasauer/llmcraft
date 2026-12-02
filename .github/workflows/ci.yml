@@ -51,6 +51,22 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Bauen
-        run: cargo build --workspace --all-targets
+        run: cargo build --workspace --all-targets --locked
       - name: Tests
         run: cargo test --workspace
+
+  # Format und Lints: unsafe nur in den benannten Modulen, kein unwrap/expect/panic
+  # außerhalb von Tests (als Fehler eingestellt in Cargo.toml).
+  lint:
+    name: Format und Lints
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked

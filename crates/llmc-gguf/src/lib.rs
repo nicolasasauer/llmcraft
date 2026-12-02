@@ -76,10 +76,7 @@ impl GgufHeader {
     }
 
     fn str_fact(&self, key: &str) -> Fact<String> {
-        Fact::from_option(
-            self.get(key).and_then(Value::as_str).map(str::to_owned),
-            format!("{key} fehlt in den Metadaten"),
-        )
+        Fact::from_option(self.get(key).and_then(Value::as_str).map(str::to_owned), format!("{key} fehlt in den Metadaten"))
     }
 
     pub fn summary(&self) -> ModelSummary {
@@ -187,7 +184,7 @@ impl GgufHeader {
         let mut notes = Vec::new();
         if let Some(interval) = self.arch_u64(arch, "full_attention_interval").filter(|&i| i > 1) {
             for (i, h) in kv_heads.iter_mut().enumerate() {
-                if (i as u64 + 1) % interval != 0 {
+                if !(i as u64 + 1).is_multiple_of(interval) {
                     *h = 0;
                 }
             }
@@ -200,11 +197,7 @@ impl GgufHeader {
         }
 
         let per_token: f64 = kv_heads.iter().map(|&h| (h * (k_len + v_len)) as f64 * 2.0).sum();
-        if notes.is_empty() {
-            Fact::known(per_token)
-        } else {
-            Fact::known_with_note(per_token, notes.join("; "))
-        }
+        if notes.is_empty() { Fact::known(per_token) } else { Fact::known_with_note(per_token, notes.join("; ")) }
     }
 }
 
@@ -259,11 +252,7 @@ pub fn quant_from_filename(name: &str) -> Option<String> {
     let pos = tokens.iter().rposition(|t| is_quant_token(t))?;
     let q = tokens[pos];
     // Dynamische Quantisierungen von unsloth tragen das Präfix `UD-`.
-    if pos > 0 && tokens[pos - 1] == "UD" {
-        Some(format!("UD-{q}"))
-    } else {
-        Some(q.to_string())
-    }
+    if pos > 0 && tokens[pos - 1] == "UD" { Some(format!("UD-{q}")) } else { Some(q.to_string()) }
 }
 
 /// `Q4_K_M`, `IQ2_XXS`, `Q8_0`, `TQ1_0`, `BF16`, `F16`, `F32`, `MXFP4`, `MXFP4_MOE` …

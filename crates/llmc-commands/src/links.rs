@@ -19,11 +19,7 @@ pub struct Links {
 }
 
 pub async fn links(_ctx: &Ctx, _args: LinksArgs) -> Result<Links, CmdError> {
-    Ok(Links {
-        source: env!("CARGO_PKG_REPOSITORY"),
-        suite: "https://getartcraft.com",
-        suite_community: "https://discord.gg/artcraft",
-    })
+    Ok(Links { source: env!("CARGO_PKG_REPOSITORY"), suite: "https://getartcraft.com", suite_community: "https://discord.gg/artcraft" })
 }
 
 command!(

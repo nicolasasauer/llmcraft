@@ -7,8 +7,7 @@
 // Prüfwerkzeug, kein Produktcode: ein Abbruch mit Meldung ist hier das gewünschte Verhalten.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-
-use llmc_infer::ops::{matmul, QMatrix};
+use llmc_infer::ops::{QMatrix, matmul};
 use llmc_infer::quant::{Acts, GgmlType};
 use std::time::Instant;
 fn main() {
@@ -16,7 +15,12 @@ fn main() {
     let wf: Vec<f32> = (0..rows * cols).map(|i| ((i * 2654435761usize) % 1000) as f32 / 1000.0 - 0.5).collect();
     let bytes: Vec<u8> = wf.iter().flat_map(|v| v.to_le_bytes()).collect();
     let mut q8 = Vec::new();
-    for b in 0..rows * cols / 32 { q8.extend_from_slice(&[0x00, 0x3c]); for i in 0..32 { q8.push(((b * 7 + i * 13) % 255) as u8); } }
+    for b in 0..rows * cols / 32 {
+        q8.extend_from_slice(&[0x00, 0x3c]);
+        for i in 0..32 {
+            q8.push(((b * 7 + i * 13) % 255) as u8);
+        }
+    }
     for &(name, ty, data) in &[("F32", GgmlType::F32, &bytes), ("Q8_0", GgmlType::Q8_0, &q8)] {
         let w = QMatrix { ty, data, rows, cols };
         for n in [1usize, 32] {

@@ -94,11 +94,7 @@ impl ChatTemplate {
         } else if t.contains("<<SYS>>") {
             Family::Llama2
         } else if t.contains("[INST]") {
-            if t.contains("[INST] ") || t.contains("' [/INST]'") || t.contains("\" [/INST]\"") {
-                Family::MistralV1
-            } else {
-                Family::MistralTekken
-            }
+            if t.contains("[INST] ") || t.contains("' [/INST]'") || t.contains("\" [/INST]\"") { Family::MistralV1 } else { Family::MistralTekken }
         } else if t.contains("<|assistant|>") && t.contains("<|end|>") {
             Family::Phi3
         } else if template.is_none() && has_token("<|im_start|>") {
@@ -197,10 +193,10 @@ impl ChatTemplate {
                 for (i, m) in turns.iter().enumerate() {
                     let role = if m.role == Role::Assistant { "model" } else { "user" };
                     p.special(&format!("<start_of_turn>{role}\n"));
-                    if i == 0 {
-                        if let Some(s) = &system {
-                            p.text(&format!("{s}\n\n"));
-                        }
+                    if i == 0
+                        && let Some(s) = &system
+                    {
+                        p.text(&format!("{s}\n\n"));
                     }
                     p.text(m.content.trim());
                     p.special("<end_of_turn>\n");
@@ -370,10 +366,7 @@ mod tests {
     #[test]
     fn llama3() {
         let t = ChatTemplate::detect(Some("<|start_header_id|>"), |_| false);
-        let p = t.render(
-            &[Msg { role: Role::System, content: "S" }, Msg { role: Role::User, content: "Q" }],
-            None,
-        );
+        let p = t.render(&[Msg { role: Role::System, content: "S" }, Msg { role: Role::User, content: "Q" }], None);
         assert_eq!(
             flat(&p),
             "<|start_header_id|>system<|end_header_id|>\n\nS<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nQ<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"

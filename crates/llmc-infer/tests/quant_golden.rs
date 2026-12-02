@@ -5,12 +5,11 @@
 // Prüfwerkzeug, kein Produktcode: ein Abbruch mit Meldung ist hier das gewünschte Verhalten.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-
 mod common;
 
 use llmc_infer::gguf::GgufFile;
-use llmc_infer::ops::{matmul, QMatrix};
-use llmc_infer::quant::{dequantize_row, Acts};
+use llmc_infer::ops::{QMatrix, matmul};
+use llmc_infer::quant::{Acts, dequantize_row};
 
 const TYPES: [&str; 12] = ["F16", "BF16", "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K"];
 

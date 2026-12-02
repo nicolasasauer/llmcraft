@@ -5,7 +5,6 @@
 // Prüfwerkzeug, kein Produktcode: ein Abbruch mit Meldung ist hier das gewünschte Verhalten.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-
 use llmc_infer::Model;
 use std::path::Path;
 use std::time::Instant;

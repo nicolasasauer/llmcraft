@@ -104,14 +104,11 @@ impl Tokenizer {
             "qwen2" | "deepseek-r1-qwen" | "stablelm2" | "hunyuan" => Pre::Qwen2,
             "qwen35" => Pre::Qwen35,
             "tekken" | "pixtral" => Pre::Tekken,
-            "smollm" | "starcoder" | "refact" | "command-r" | "codeshell" | "exaone" | "minerva-7b" | "mellum2" => {
-                Pre::Gpt2Digits
-            }
+            "smollm" | "starcoder" | "refact" | "command-r" | "codeshell" | "exaone" | "minerva-7b" | "mellum2" => Pre::Gpt2Digits,
             _ => Pre::Gpt2,
         };
         const GPT2_NAMES: [&str; 9] = ["default", "gpt-2", "gpt2", "phi-2", "jina-es", "jina-de", "mpt", "olmo", "jais"];
-        let pre_unknown =
-            (kind == Kind::Bpe && pre == Pre::Gpt2 && !GPT2_NAMES.contains(&pre_name)).then(|| pre_name.to_string());
+        let pre_unknown = (kind == Kind::Bpe && pre == Pre::Gpt2 && !GPT2_NAMES.contains(&pre_name)).then(|| pre_name.to_string());
         let ignore_merges = matches!(pre_name, "llama3" | "llama-v3" | "llama-bpe" | "falcon3" | "lfm2" | "tekken" | "pixtral");
 
         let (byte_to_char, char_to_byte) = byte_unicode_map();
@@ -146,10 +143,8 @@ impl Tokenizer {
         let add_bos = g.bool("tokenizer.ggml.add_bos_token").unwrap_or(kind == Kind::Spm || pre == Pre::Llama3) && bos.is_some();
         let add_space_prefix = g.bool("tokenizer.ggml.add_space_prefix").unwrap_or(kind == Kind::Spm);
 
-        let mut eog: Vec<u32> = ["tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id", "tokenizer.ggml.eom_token_id"]
-            .iter()
-            .filter_map(|k| id(k))
-            .collect();
+        let mut eog: Vec<u32> =
+            ["tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id", "tokenizer.ggml.eom_token_id"].iter().filter_map(|k| id(k)).collect();
         const END_TEXTS: [&str; 12] = [
             "<|eot_id|>",
             "<|im_end|>",
@@ -165,10 +160,11 @@ impl Tokenizer {
             "</s>",
         ];
         for t in END_TEXTS {
-            if let Some(&i) = to_id.get(t) {
-                if matches!(types[i as usize], TYPE_CONTROL | TYPE_USER_DEFINED) && !eog.contains(&i) {
-                    eog.push(i);
-                }
+            if let Some(&i) = to_id.get(t)
+                && matches!(types[i as usize], TYPE_CONTROL | TYPE_USER_DEFINED)
+                && !eog.contains(&i)
+            {
+                eog.push(i);
             }
         }
         let unk = id("tokenizer.ggml.unknown_token_id");
@@ -219,14 +215,14 @@ impl Tokenizer {
     pub fn encode(&self, segments: &[Segment], add_bos: bool) -> Vec<u32> {
         let mut out = Vec::new();
         let mut prev_special = true;
-        if add_bos && self.add_bos {
-            if let Some(b) = self.bos {
-                out.push(b);
-            }
+        if add_bos
+            && self.add_bos
+            && let Some(b) = self.bos
+        {
+            out.push(b);
         }
         for seg in segments {
-            let pieces: Vec<Result<u32, &str>> =
-                if seg.special { self.split_special(seg.text) } else { vec![Err(seg.text)] };
+            let pieces: Vec<Result<u32, &str>> = if seg.special { self.split_special(seg.text) } else { vec![Err(seg.text)] };
             for p in pieces {
                 match p {
                     Ok(id) => {
@@ -291,11 +287,11 @@ impl Tokenizer {
     fn bpe(&self, text: &str, out: &mut Vec<u32>) {
         for word in pre_split(text, self.pre) {
             let mapped: String = word.bytes().map(|b| self.byte_to_char[b as usize]).collect();
-            if self.ignore_merges {
-                if let Some(&id) = self.to_id.get(&mapped) {
-                    out.push(id);
-                    continue;
-                }
+            if self.ignore_merges
+                && let Some(&id) = self.to_id.get(&mapped)
+            {
+                out.push(id);
+                continue;
             }
             let mut syms: Vec<u32> = Vec::with_capacity(mapped.len());
             for c in mapped.chars() {
@@ -312,10 +308,10 @@ impl Tokenizer {
             loop {
                 let mut best: Option<(usize, u32, u32)> = None;
                 for i in 0..syms.len().saturating_sub(1) {
-                    if let Some(&(rank, id)) = self.merges.get(&(syms[i], syms[i + 1])) {
-                        if best.is_none_or(|(_, r, _)| rank < r) {
-                            best = Some((i, rank, id));
-                        }
+                    if let Some(&(rank, id)) = self.merges.get(&(syms[i], syms[i + 1]))
+                        && best.is_none_or(|(_, r, _)| rank < r)
+                    {
+                        best = Some((i, rank, id));
                     }
                 }
                 let Some((i, _, id)) = best else { break };
@@ -436,12 +432,11 @@ impl Tokenizer {
                 out
             }
             Kind::Spm => {
-                if ty == TYPE_BYTE {
-                    if let Some(h) = text.strip_prefix("<0x").and_then(|t| t.strip_suffix('>')) {
-                        if let Ok(b) = u8::from_str_radix(h, 16) {
-                            return vec![b];
-                        }
-                    }
+                if ty == TYPE_BYTE
+                    && let Some(h) = text.strip_prefix("<0x").and_then(|t| t.strip_suffix('>'))
+                    && let Ok(b) = u8::from_str_radix(h, 16)
+                {
+                    return vec![b];
                 }
                 if ty == TYPE_UNKNOWN {
                     return " \u{2047} ".as_bytes().to_vec();

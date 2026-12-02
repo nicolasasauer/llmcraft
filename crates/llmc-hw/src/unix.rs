@@ -47,9 +47,7 @@ fn amd_sysfs() -> Result<Vec<Gpu>, String> {
         let dev = e.path().join("device");
         let read = |f: &str| std::fs::read_to_string(dev.join(f)).ok().and_then(|s| s.trim().parse::<u64>().ok());
         let Some(total) = read("mem_info_vram_total") else { continue };
-        let product = std::fs::read_to_string(dev.join("product_name"))
-            .map(|s| s.trim().to_string())
-            .unwrap_or_else(|_| format!("AMD GPU ({name})"));
+        let product = std::fs::read_to_string(dev.join("product_name")).map(|s| s.trim().to_string()).unwrap_or_else(|_| format!("AMD GPU ({name})"));
         out.push(Gpu {
             name: product,
             vendor: "amd".into(),
@@ -83,11 +81,7 @@ pub fn memory() -> Memory {
         return Memory { total_bytes: Fact::unknown(n), available_bytes: Fact::unknown(n) };
     };
     let field = |key: &str| {
-        text.lines()
-            .find(|l| l.starts_with(key))
-            .and_then(|l| l.split_whitespace().nth(1))
-            .and_then(|v| v.parse::<u64>().ok())
-            .map(|kib| kib * 1024)
+        text.lines().find(|l| l.starts_with(key)).and_then(|l| l.split_whitespace().nth(1)).and_then(|v| v.parse::<u64>().ok()).map(|kib| kib * 1024)
     };
     Memory {
         total_bytes: Fact::from_option(field("MemTotal:"), "MemTotal fehlt"),

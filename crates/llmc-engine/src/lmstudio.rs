@@ -1,10 +1,10 @@
 //! Adapter für einen laufenden LM-Studio-Server (REST-API v0).
 
 use crate::sse::{base_metrics, pump_openai};
-use crate::{http, Backend, BackendHealth, ModelEntry, ModelState};
+use crate::{Backend, BackendHealth, ModelEntry, ModelState, http};
 use async_trait::async_trait;
 use llmc_core::{ChatRequest, Event, Fact, GpuMode, Phase, Role};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::time::Instant;
 use tokio::sync::mpsc;
 
@@ -16,10 +16,7 @@ pub struct LmStudio {
 impl LmStudio {
     /// `LMSTUDIO_URL`, sonst `http://127.0.0.1:1234`.
     pub fn from_env() -> Self {
-        let base = std::env::var("LMSTUDIO_URL")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "http://127.0.0.1:1234".into());
+        let base = std::env::var("LMSTUDIO_URL").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "http://127.0.0.1:1234".into());
         Self { base: base.trim_end_matches('/').to_string(), http: http() }
     }
 
@@ -41,13 +38,7 @@ impl Backend for LmStudio {
 
     async fn health(&self) -> BackendHealth {
         match self.raw_models().await {
-            Ok(_) => BackendHealth {
-                backend: "lmstudio",
-                reachable: true,
-                version: None,
-                message: Some(self.base.clone()),
-                hint: None,
-            },
+            Ok(_) => BackendHealth { backend: "lmstudio", reachable: true, version: None, message: Some(self.base.clone()), hint: None },
             Err(e) => BackendHealth {
                 backend: "lmstudio",
                 reachable: false,
@@ -67,9 +58,7 @@ impl Backend for LmStudio {
             .filter(|m| m["type"].as_str() != Some("embeddings"))
             .filter_map(|m| {
                 let id = m["id"].as_str()?.to_string();
-                let s = |k: &str, what: &str| {
-                    Fact::from_option(m[k].as_str().map(str::to_owned), format!("LM Studio nennt {what} nicht"))
-                };
+                let s = |k: &str, what: &str| Fact::from_option(m[k].as_str().map(str::to_owned), format!("LM Studio nennt {what} nicht"));
                 let caps: Option<Vec<&str>> = m["capabilities"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect());
                 Some(ModelEntry {
                     backend: "lmstudio",

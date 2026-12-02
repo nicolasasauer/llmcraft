@@ -6,9 +6,8 @@
 // Prüfwerkzeug, kein Produktcode: ein Abbruch mit Meldung ist hier das gewünschte Verhalten.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-
-use llmc_infer::gguf::GgufFile;
 use llmc_infer::Tokenizer;
+use llmc_infer::gguf::GgufFile;
 use std::path::Path;
 
 fn main() {

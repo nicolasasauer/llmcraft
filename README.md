@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/app-icon/hicolor/256x256/apps/llmcraft.png" width="128" height="128" alt="LLM-Craft-Icon: ein gestochener Rabe auf einer petrolfarbenen Kachel">
+</p>
+
 # LLM Craft
 
 Werkstatt für lokale Sprachmodelle: Modelle finden, prüfen, laden und ausführen, ohne dass etwas den Rechner verlässt. Das Konzept steht in [KONZEPT.md](KONZEPT.md).
@@ -19,12 +23,22 @@ Der erste Build dauert länger, weil die Desktop-App das Craft-Framework aus
 
 ## Desktop-App
 
-`llmcraft` ist auf dem Craft-Framework gebaut wie DeckCraft und die übrigen Crafts (egui, `ShellApp`, `AppShell`):
+`llmcraft` ist auf dem Craft-Framework gebaut wie DeckCraft und die übrigen Crafts (egui, `ShellApp`, `AppShell`). Links eine Seitenleiste mit den vier Bereichen und der Auslastung von Grafik- und Arbeitsspeicher, unten eine Statusleiste mit den Backends und dem laufenden Download. Hell- und Dunkelmodus folgen dem System; der Akzent ist das Petrol des Icons.
 
-- **Bibliothek:** Modelle aller Backends, Suche auf Hugging Face, Dateien eines Repos mit Hardware-Ampel je Quantisierung und Kontextlänge, Download mit Fortschritt.
-- **Chat:** Verlauf, Phasen des Sendevorgangs, Denkschritte (live, danach eingeklappt), Messwerte; rechts Einstellungen für System-Prompt, Temperatur, Kontext, GPU und Denkschritte.
-- **System:** Backends, GPUs, Arbeitsspeicher und Ordner, wie `doctor`.
-- **Statusleiste:** VRAM der Inferenz-GPU, Warnung, wenn der Treiber Grafikspeicher in den System-RAM auslagert, und der Zustand der Backends.
+![Chat](docs/images/chat.png)
+
+- **Chat:** Modellwahl oben, Verlauf als Unterhaltung mit einfachem Markdown (Listen, Fettdruck, Codeblöcke mit Kopierknopf), Denkschritte live und danach eingeklappt, Messwerte unter jeder Antwort. Ohne Modell zeigt der Chat die vorhandenen Modelle zum Anklicken, ein neuer Chat Vorschläge zum Einstieg. Enter sendet, Shift+Enter bricht die Zeile um. Rechts lassen sich die gespeicherten Chats und die Einstellungen einblenden: System-Prompt, Antwortstil (Präzise, Ausgewogen, Kreativ oder eigene Temperatur), Denkschritte, Kontext und GPU. Chats und Einstellungen bleiben über Neustarts erhalten; eine unterbrochene Antwort ist als solche markiert und lässt sich erneut anfordern.
+- **Bibliothek:** alle Modelle aller Backends als Karten mit Größe, Quantisierung, Kontext und Fähigkeiten; Filter nach Name und Backend.
+- **Entdecken:** Suche auf Hugging Face mit beliebten Vorschlägen, Dateien eines Repos mit Hardware-Ampel je Quantisierung und Kontextlänge. Die größte Variante, die in den Grafikspeicher passt, ist als „Empfohlen“ markiert. Downloads mit Fortschritt; ein fertiges Modell öffnet sich mit einem Klick im Chat.
+- **System:** Backends mit Hinweisen, was fehlt, GPUs, Arbeitsspeicher und Ordner, wie `doctor`; dazu Modellordner, Hugging-Face-Token (Schlüsselbund) und Sprache.
+
+| Bibliothek | Entdecken | Dunkelmodus |
+|---|---|---|
+| ![Bibliothek](docs/images/bibliothek.png) | ![Dateien eines Repos](docs/images/entdecken-dateien.png) | ![Chat im Dunkelmodus](docs/images/chat-dunkel.png) |
+
+Das Icon, ein gestochener Rabe im Stil der Crafting Apps, und seine Dateien sind in [assets/app-icon](assets/app-icon/README.md) beschrieben.
+
+Für Screenshots und Arbeit an der Oberfläche ohne laufende Backends füllt `LLMCRAFT_DEMO=1` die App mit Beispieldaten; `LLMCRAFT_DEMO_VIEW` (`chat`, `settings`, `start`, `welcome`, `library`, `discover`, `repo`, `system`) wählt die Ansicht, `LLMCRAFT_DEMO_MODE=dark` den Dunkelmodus.
 
 Starten:
 
@@ -38,7 +52,7 @@ Verknüpfung auf dem Desktop und im Startmenü (unter Linux ein `.desktop`-Eintr
 llmcraft-cli install-shortcut
 ```
 
-`--no-desktop`, `--no-start-menu` und `--remove` steuern, was angelegt oder entfernt wird. Die Verknüpfung zeigt auf die `llmcraft.exe` neben der CLI, also am besten einen Release-Build nehmen.
+`--no-desktop`, `--no-start-menu` und `--remove` steuern, was angelegt oder entfernt wird. Die Verknüpfung zeigt auf die `llmcraft.exe` neben der CLI, also am besten einen Release-Build nehmen. Unter Linux legt der Befehl auch das Icon im hicolor-Thema ab.
 
 ## Befehle
 
@@ -52,7 +66,12 @@ llmcraft-cli install-shortcut
 | `fit <ziel> [--ctx N] [--kv f16\|q8_0\|q4_0]` | passt das Modell in den Grafikspeicher? |
 | `pull <besitzer/repo> [--quant Q4_K_M]` | herunterladen, fortsetzbar, mit SHA-256-Prüfung |
 | `run <modell> [-p "Frage"]` | chatten; ohne `-p` interaktiv |
+| `chats [list\|show <id>\|delete <id>]` | gespeicherte Chats; `run --chat new` beginnt einen, `run --chat <id>` setzt ihn fort |
+| `settings [show\|set …]` | Einstellungen zeigen und ändern |
+| `token [status\|set\|clear]` | Hugging-Face-Token im Schlüsselbund des Systems |
 | `serve [--port 11500]` | OpenAI-kompatibler API-Server für andere Crafts und Werkzeuge |
+| `mcp --automation-read-root <ordner> --automation-write-root <ordner>` | MCP-Server für Agents |
+| `commands`, `call <befehl>` | das Befehlsregister auflisten; einen Befehl mit JSON-Parametern ausführen |
 | `ui` | startet die Desktop-App |
 | `install-shortcut` | Verknüpfungen für die Desktop-App anlegen oder entfernen |
 
@@ -86,7 +105,13 @@ Noch nicht dabei: Rechnen auf der GPU. Bis dahin kann ein vorhandener `llama-ser
 
 ## MCP-Server
 
-`llmcraft-mcp` macht LLM Craft für Agents steuerbar, in derselben Form wie die anderen Crafts der ArtCraft-Suite (Protokoll über `craft-mcp-server` aus den craft-libs). Er spricht MCP über stdio:
+`llmcraft-cli mcp` macht LLM Craft für Agents steuerbar, in derselben Form wie die anderen Crafts der ArtCraft-Suite (Protokoll über `craft-mcp-server` aus den craft-libs). Er spricht MCP über stdio und startet nur mit Roots: Ordnern, aus denen ein Agent lesen und in die er schreiben darf. Jeder Pfad eines Befehls wird dagegen geprüft; ein Pfad außerhalb wird mit `denied` abgelehnt.
+
+```powershell
+claude mcp add llmcraft -- C:\Pfad\zu\llmcraft-cli.exe mcp --automation-read-root C:\Modelle --automation-write-root C:\Modelle
+```
+
+Der Modellordner muss in einer Schreib-Root liegen, damit ein Agent Modelle laden kann; der Chat-Ordner, damit er Chats speichern kann.
 
 | Werkzeug | Zweck |
 |---|---|
@@ -95,13 +120,41 @@ Noch nicht dabei: Rechnen auf der GPU. Bis dahin kann ein vorhandener `llama-ser
 | `batch` | mehrere Befehle nacheinander, Halt beim ersten Fehler |
 | `chat` | ein lokales Modell antworten lassen (Kurzform für `chat.send`) |
 
-Befehle bisher: `app.links`, `app.doctor`, `models.list`, `hub.search`, `chat.send`. Sie liegen im Crate `llmc-commands` und lassen sich auch direkt aus Rust aufrufen (typisierte Funktionen wie `llmc_commands::chat`).
+## Befehlsregister
 
-Einbinden, z. B. in Claude Code:
+Jede Aktion ist ein Befehl im Crate `llmc-commands`. Kommandozeile, Desktop-App und MCP-Server rufen dieselben Befehle auf; aus Rust gibt es sie als typisierte Funktionen (`llmc_commands::chat`).
 
-```powershell
-claude mcp add llmcraft -- C:\Pfad\zu\llmcraft-mcp.exe
-```
+| Befehl | Wirkung | Zweck |
+|---|---|---|
+| `app.links`, `app.doctor` | read, network | Links; Diagnose von Backends, Hardware, Ordnern und Hugging Face |
+| `settings.get`, `settings.set` | read, files | Einstellungen lesen und ändern |
+| `models.list` | read | Modelle aller Backends |
+| `model.info`, `model.fit` | network | Metadaten einer GGUF-Datei; passt sie in den Grafikspeicher? |
+| `hub.search`, `hub.files`, `hub.pull` | network, files | suchen, Dateien eines Repos mit Hardware-Check, herunterladen |
+| `hub.token.status`, `hub.token.clear` | read, files | Hugging-Face-Token: woher es kommt; aus dem Schlüsselbund entfernen |
+| `chat.send` | load | Antwort eines Modells, auf Wunsch in einen gespeicherten Chat |
+| `chats.list`, `chats.get`, `chats.delete` | read, files | gespeicherte Chats |
+
+`llmcraft-cli commands` listet sie, `llmcraft-cli call <befehl> --args '{…}'` führt einen aus und gibt sein JSON-Ergebnis zurück. Titel, Beschreibungen und Fehler der Befehle sind englisch, weil Agents sie lesen.
+
+## Was wo gespeichert wird
+
+LLM Craft folgt der Speicherregel der Craft-Suite:
+
+| Was | Wo |
+|---|---|
+| Modelle | der gemeinsame Modellordner der Suite, `%LOCALAPPDATA%\ArtCraft\models` (Linux: `$XDG_DATA_HOME/ArtCraft/models`); änderbar in der App unter System oder mit `llmcraft-cli settings set --models-dir` |
+| Einstellungen | `config.toml` im Konfigurationsordner (`%APPDATA%\llmcraft`, `~/.config/llmcraft`), über `craft-settings`: atomar gespeichert, mit Sicherung |
+| Chats | eine JSON-Datei je Chat in `%LOCALAPPDATA%\llmcraft\chats` |
+| Hugging-Face-Token | Schlüsselbund des Systems (`llmcraft-cli token set`), oder die Umgebungsvariable `HF_TOKEN` |
+
+Der frühere Modellordner `%LOCALAPPDATA%\llmcraft\models` wird weiter mitgelesen; dort liegende Modelle bleiben nutzbar, neue Downloads gehen in den Ordner der Suite.
+
+Ein Chat wird gespeichert, bevor das Modell rechnet, und laufend fortgeschrieben. Bricht die App ab, bleibt die halbe Antwort erhalten und ist als unterbrochen markiert; sie geht nicht wieder an das Modell.
+
+## Sprache
+
+Die Texte von App und Kommandozeile stehen englisch im Code und werden über `craft-i18n` übersetzt (Crate `llmc-l10n`). Der deutsche Katalog liegt im Repo unter `crates/llmc-l10n/locales/de/llmcraft.tsv`. Die Sprache folgt dem System und lässt sich unter System oder mit `llmcraft-cli settings set --language de` festlegen. Meldungen aus den unteren Crates (Engine, Hub, GGUF) sind noch deutsch.
 
 ## Backends
 
@@ -133,14 +186,16 @@ Hinweis für Windows: Ein geladenes Modell ist als Datei gesperrt und lässt sic
 
 | Variable | Bedeutung |
 |---|---|
-| `LLMCRAFT_HOME` | Datenverzeichnis (Vorgabe: `%LOCALAPPDATA%\llmcraft`) |
-| `LLMCRAFT_MODELS` | Modellordner (Vorgabe: `<home>\models`) |
+| `LLMCRAFT_HOME` | legt Daten, Modelle, Einstellungen und Chats in einen Ordner; der Schlüsselbund wird dann nicht benutzt (für Tests und Agenten) |
+| `LLMCRAFT_MODELS` | Modellordner (Vorgabe: der Modellordner der Suite) |
+| `LLMCRAFT_CONFIG_DIR` | Ordner für `config.toml` |
+| `CRAFT_I18N_DIR` | beim Bauen: ein Checkout von craft-i18n, dessen Kataloge mit eingebettet werden |
 | `LLMCRAFT_LLAMA_SERVER` | Pfad zu `llama-server` (optional) |
 | `LLMCRAFT_API_TOKEN` | Token für `serve` |
 | `LLMCRAFT_THREADS` | Rechen-Threads der eigenen Engine (Vorgabe: physische Kerne, auf Apple Silicon die Leistungskerne) |
 | `LLMCRAFT_NO_SIMD` | gesetzt: eigene Engine ohne AVX2-/NEON-Kern (zur Fehlersuche) |
 | `RAYON_NUM_THREADS` | Rechen-Threads der eigenen Engine (Vorgabe: alle Kerne) |
-| `HF_TOKEN` | Token für geschützte Hugging-Face-Repos |
+| `HF_TOKEN` | Token für geschützte Hugging-Face-Repos; hat Vorrang vor dem Schlüsselbund |
 | `OLLAMA_HOST`, `LMSTUDIO_URL` | Adressen der Fremd-Backends |
 | `NO_COLOR` | Farben abschalten |
 
@@ -155,7 +210,8 @@ Hinweis für Windows: Ein geladenes Modell ist als Datei gesperrt und lässt sic
 | `llmc-infer` | die eigene Inferenz-Engine: GGUF laden, Tokenizer, Chat-Vorlagen, Transformer, Sampling |
 | `llmc-engine` | Backends `llmcraft` (eigene Engine), optional `llamacpp`, `ollama`, `lmstudio` hinter einem Trait, Herzschlag bei Stille |
 | `llmc-commands` | Befehlsregister: jede Aktion ist ein Befehl (typisiert und als JSON) |
-| `llmc-mcp` | `llmcraft-mcp`, MCP-Server über stdio |
+| `llmc-mcp` | MCP-Server über stdio, gestartet mit `llmcraft-cli mcp` |
+| `llmc-l10n` | Texte der Oberflächen: englischer Quelltext, Übersetzung über `craft-i18n` |
 | `llmc-cli` | `llmcraft-cli` |
 | `llmc-app` | `llmcraft`, die Desktop-App auf dem Craft-Framework |
 

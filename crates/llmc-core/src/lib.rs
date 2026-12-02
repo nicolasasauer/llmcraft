@@ -15,9 +15,7 @@ pub fn validate_model_name(name: &str) -> Result<(), String> {
     let mut chars = name.chars();
     match chars.next() {
         None => return Err("Modellname ist leer".into()),
-        Some(c) if !c.is_ascii_alphanumeric() => {
-            return Err(format!("Modellname muss mit Buchstabe oder Ziffer beginnen: {name:?}"))
-        }
+        Some(c) if !c.is_ascii_alphanumeric() => return Err(format!("Modellname muss mit Buchstabe oder Ziffer beginnen: {name:?}")),
         _ => {}
     }
     if let Some(bad) = chars.find(|c| !(c.is_ascii_alphanumeric() || "._:/@+-".contains(*c))) {
@@ -38,11 +36,7 @@ pub fn human_bytes(bytes: u64) -> String {
         v /= 1024.0;
         i += 1;
     }
-    if i == 0 {
-        format!("{bytes} B")
-    } else {
-        format!("{v:.1} {}", UNITS[i])
-    }
+    if i == 0 { format!("{bytes} B") } else { format!("{v:.1} {}", UNITS[i]) }
 }
 
 #[cfg(test)]

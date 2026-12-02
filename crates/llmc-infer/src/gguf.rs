@@ -4,7 +4,7 @@
 // Eines der Module, in denen `unsafe` erlaubt ist (siehe AGENTS.md).
 #![allow(unsafe_code)]
 
-use crate::quant::{type_name, GgmlType};
+use crate::quant::{GgmlType, type_name};
 use llmc_gguf::{GgufHeader, Value};
 use memmap2::Mmap;
 use std::collections::{BTreeMap, HashMap};
@@ -39,13 +39,7 @@ impl GgufFile {
     /// Öffnet eine Datei oder, bei `…-00001-of-0000N.gguf`, alle Teile.
     pub fn open(path: &Path) -> Result<Self, String> {
         let paths = split_parts(path);
-        let mut out = GgufFile {
-            maps: Vec::new(),
-            meta: BTreeMap::new(),
-            tensors: HashMap::new(),
-            unsupported: Vec::new(),
-            paths: paths.clone(),
-        };
+        let mut out = GgufFile { maps: Vec::new(), meta: BTreeMap::new(), tensors: HashMap::new(), unsupported: Vec::new(), paths: paths.clone() };
         for (i, p) in paths.iter().enumerate() {
             let f = std::fs::File::open(p).map_err(|e| format!("{} nicht lesbar: {e}", p.display()))?;
             // SAFETY: Die Datei wird nur gelesen. Wird sie während des Betriebs
@@ -154,9 +148,7 @@ fn split_parts(path: &Path) -> Vec<PathBuf> {
         .and_then(|s| s.rsplit_once("-of-"))
         .and_then(|(rest, total)| Some((rest.strip_suffix("-00001")?, total, total.parse::<u32>().ok()?)));
     match parsed {
-        Some((base, total, n)) if n > 1 => {
-            (1..=n).map(|i| path.with_file_name(format!("{base}-{i:05}-of-{total}.gguf"))).collect()
-        }
+        Some((base, total, n)) if n > 1 => (1..=n).map(|i| path.with_file_name(format!("{base}-{i:05}-of-{total}.gguf"))).collect(),
         _ => vec![path.to_path_buf()],
     }
 }

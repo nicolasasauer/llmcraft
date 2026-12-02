@@ -74,10 +74,7 @@ pub fn estimate(input: &FitInput) -> FitReport {
             vram_free_bytes: input.vram_free_bytes.clone(),
             gpu_fraction: Fact::unknown("KV-Cache nicht abschätzbar"),
             verdict: Verdict::NotEstimable,
-            reason: Some(format!(
-                "KV-Cache nicht abschätzbar: {}",
-                input.kv_bytes_per_token.note.clone().unwrap_or_default()
-            )),
+            reason: Some(format!("KV-Cache nicht abschätzbar: {}", input.kv_bytes_per_token.note.clone().unwrap_or_default())),
         };
     };
 
@@ -96,10 +93,7 @@ pub fn estimate(input: &FitInput) -> FitReport {
 
     let Some(&free) = input.vram_free_bytes.get() else {
         return FitReport {
-            reason: Some(format!(
-                "freier Grafikspeicher unbekannt: {}",
-                input.vram_free_bytes.note.clone().unwrap_or_default()
-            )),
+            reason: Some(format!("freier Grafikspeicher unbekannt: {}", input.vram_free_bytes.note.clone().unwrap_or_default())),
             ..base
         };
     };
@@ -112,10 +106,9 @@ pub fn estimate(input: &FitInput) -> FitReport {
     } else {
         let rest = total - free;
         match input.ram_available_bytes.get() {
-            Some(&ram) if rest <= ram => (
-                Verdict::PartialCpu,
-                Some(format!("etwa {:.0} % auf der GPU, der Rest im Arbeitsspeicher: deutlich langsamer", fraction * 100.0)),
-            ),
+            Some(&ram) if rest <= ram => {
+                (Verdict::PartialCpu, Some(format!("etwa {:.0} % auf der GPU, der Rest im Arbeitsspeicher: deutlich langsamer", fraction * 100.0)))
+            }
             Some(_) => (Verdict::TooLarge, Some("passt weder in Grafik- noch in Arbeitsspeicher".into())),
             None => (Verdict::PartialCpu, Some("passt nicht ganz in den Grafikspeicher; freier Arbeitsspeicher unbekannt".into())),
         }

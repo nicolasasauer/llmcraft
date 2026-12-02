@@ -33,7 +33,10 @@ pub struct GenerateParams {
 pub enum GenEvent {
     /// Fortschritt beim Einlesen des Prompts (Tokens im Cache von insgesamt).
     /// Auch hier beendet `false` die Arbeit.
-    Prompt { done: usize, total: usize },
+    Prompt {
+        done: usize,
+        total: usize,
+    },
     /// Prompt ist eingelesen, das erste Token folgt.
     PromptDone,
     Reasoning(String),
@@ -79,11 +82,7 @@ impl Session {
         let model = Model::load(path)?;
         let tokenizer = Tokenizer::from_gguf(&model.file)?;
         if tokenizer.vocab_size() > model.cfg.n_vocab {
-            return Err(format!(
-                "Vokabular ({}) ist größer als die Einbettungsmatrix ({})",
-                tokenizer.vocab_size(),
-                model.cfg.n_vocab
-            ));
+            return Err(format!("Vokabular ({}) ist größer als die Einbettungsmatrix ({})", tokenizer.vocab_size(), model.cfg.n_vocab));
         }
         let template = ChatTemplate::detect(model.file.str("tokenizer.chat_template"), |t| tokenizer.token_id(t).is_some());
         let context = context.clamp(16, model.cfg.ctx_train.max(16));
@@ -155,11 +154,8 @@ impl Session {
         let mut logits = Vec::new();
         for (ci, chunk) in todo.chunks(PROMPT_STEP).enumerate() {
             let last = ci * PROMPT_STEP == last_start;
-            let res = if last {
-                self.model.forward(chunk, &mut self.cache, false).map(|l| logits = l)
-            } else {
-                self.model.feed(chunk, &mut self.cache)
-            };
+            let res =
+                if last { self.model.forward(chunk, &mut self.cache, false).map(|l| logits = l) } else { self.model.feed(chunk, &mut self.cache) };
             if let Err(e) = res {
                 // Der Cache ist in unbekanntem Zustand: lieber leeren.
                 self.cache.truncate(0, &self.model.cfg);
@@ -193,10 +189,10 @@ impl Session {
             if !self.tokenizer.is_control(tok) {
                 for ev in text.push(&self.tokenizer.token_bytes(tok)) {
                     let (ev, hit) = stops.filter(ev);
-                    if let Some(ev) = ev {
-                        if !on(ev) {
-                            return Ok(self.stats(prompt.len(), reuse, produced, prompt_ms, t1, StopReason::Cancelled));
-                        }
+                    if let Some(ev) = ev
+                        && !on(ev)
+                    {
+                        return Ok(self.stats(prompt.len(), reuse, produced, prompt_ms, t1, StopReason::Cancelled));
                     }
                     if hit {
                         return Ok(self.stats(prompt.len(), reuse, produced, prompt_ms, t1, StopReason::Stop));

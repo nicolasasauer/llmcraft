@@ -121,16 +121,27 @@ impl Metrics {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
-    Status { phase: Phase, note: Option<String> },
+    Status {
+        phase: Phase,
+        note: Option<String>,
+    },
     /// Denkschritt: wird gezeigt und gespeichert, gehört aber nicht in die
     /// Antwort und nicht in den nächsten Prompt.
-    Reasoning { text: String },
-    Delta { text: String },
+    Reasoning {
+        text: String,
+    },
+    Delta {
+        text: String,
+    },
     /// Lebenszeichen bei Stille: trennt „rechnet noch“ von „hängt“.
     Heartbeat,
-    Done { metrics: Metrics },
+    Done {
+        metrics: Metrics,
+    },
     /// Fehler als Ereignis mit Grund, nicht als abgerissene Verbindung.
-    Error { message: String },
+    Error {
+        message: String,
+    },
 }
 
 impl Event {

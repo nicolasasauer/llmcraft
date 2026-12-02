@@ -22,7 +22,7 @@ pub use session::{GenEvent, GenerateParams, Session, Stats, StopReason};
 pub use template::{ChatTemplate, Family, Msg, Role};
 pub use tokenizer::{Segment, Tokenizer};
 
-pub use quant::{kernel, Kernel};
+pub use quant::{Kernel, kernel};
 
 /// Rechen-Threads der Engine.
 ///
@@ -40,10 +40,8 @@ pub fn threads() -> usize {
 pub(crate) fn pool() -> Option<&'static rayon::ThreadPool> {
     use std::sync::OnceLock;
     static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
-    POOL.get_or_init(|| {
-        rayon::ThreadPoolBuilder::new().num_threads(default_threads()).thread_name(|i| format!("llmc-infer-{i}")).build().ok()
-    })
-    .as_ref()
+    POOL.get_or_init(|| rayon::ThreadPoolBuilder::new().num_threads(default_threads()).thread_name(|i| format!("llmc-infer-{i}")).build().ok())
+        .as_ref()
 }
 
 /// Führt `f` im Pool der Engine aus.
@@ -56,10 +54,10 @@ pub(crate) fn in_pool<R: Send>(f: impl FnOnce() -> R + Send) -> R {
 
 fn default_threads() -> usize {
     let available = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
-    if let Some(n) = std::env::var("LLMCRAFT_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
-        if n >= 1 {
-            return n.min(256);
-        }
+    if let Some(n) = std::env::var("LLMCRAFT_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok())
+        && n >= 1
+    {
+        return n.min(256);
     }
     // `available` berücksichtigt Begrenzungen (Container, Affinität), die Zahl
     // der physischen Kerne nicht: das Kleinere von beiden gilt.

@@ -19,7 +19,10 @@ pub fn app_path() -> Result<PathBuf> {
     if !app.is_file() {
         bail!(
             "{}",
-            fp("{app} was not found next to {folder} – build it first with `cargo build --release -p llmc-app`", &[("app", APP), ("folder", &dir.display().to_string())])
+            fp(
+                "{app} was not found next to {folder} – build it first with `cargo build --release -p llmc-app`",
+                &[("app", APP), ("folder", &dir.display().to_string())]
+            )
         );
     }
     Ok(app)
@@ -66,7 +69,7 @@ pub fn install_shortcut(remove: bool, desktop: bool, start_menu: bool, json: boo
 
 #[cfg(windows)]
 mod platform {
-    use anyhow::{bail, Context, Result};
+    use anyhow::{Context, Result, bail};
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
@@ -133,20 +136,40 @@ mod platform {
     use anyhow::{Context, Result};
     use std::path::{Path, PathBuf};
 
-    /// Ein Eintrag nach freedesktop.org: erscheint im Anwendungsmenü.
+    /// Das App-Icon (der Rabe) in den Größen des hicolor-Themas.
+    const ICONS: [(&str, &[u8]); 4] = [
+        ("32x32", include_bytes!("../../../assets/app-icon/hicolor/32x32/apps/llmcraft.png")),
+        ("64x64", include_bytes!("../../../assets/app-icon/hicolor/64x64/apps/llmcraft.png")),
+        ("128x128", include_bytes!("../../../assets/app-icon/hicolor/128x128/apps/llmcraft.png")),
+        ("256x256", include_bytes!("../../../assets/app-icon/hicolor/256x256/apps/llmcraft.png")),
+    ];
+
+    /// Ein Eintrag nach freedesktop.org: erscheint im Anwendungsmenü. Die App
+    /// meldet sich unter Wayland und X11 als `llmcraft`, so ordnet das Dock das
+    /// Fenster dem Eintrag zu.
     pub fn shortcuts(app: &Path, remove: bool, desktop: bool, start_menu: bool) -> Result<Vec<PathBuf>> {
         let entry = format!(
-            "[Desktop Entry]\nType=Application\nName=LLM Craft\nComment=Local language models\nComment[de]=Lokale Sprachmodelle\nExec=\"{}\"\nTerminal=false\nCategories=Development;Utility;\n",
+            "[Desktop Entry]\nType=Application\nName=LLM Craft\nComment=Local language models\nComment[de]=Lokale Sprachmodelle\nExec=\"{}\"\nIcon=llmcraft\nStartupWMClass=llmcraft\nTerminal=false\nCategories=Development;Utility;\n",
             app.display()
         );
+        let data = dirs::data_dir().context("the data folder is missing")?;
+        for (size, png) in ICONS {
+            let p = data.join("icons/hicolor").join(size).join("apps/llmcraft.png");
+            if remove {
+                let _ = std::fs::remove_file(&p);
+            } else {
+                if let Some(parent) = p.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&p, png)?;
+            }
+        }
         let mut places = Vec::new();
         if start_menu {
             places.push(dirs::data_dir().context("the data folder is missing")?.join("applications").join("llmcraft.desktop"));
         }
-        if desktop {
-            if let Some(d) = dirs::desktop_dir() {
-                places.push(d.join("llmcraft.desktop"));
-            }
+        if desktop && let Some(d) = dirs::desktop_dir() {
+            places.push(d.join("llmcraft.desktop"));
         }
         let mut done = Vec::new();
         for p in places {
@@ -174,7 +197,7 @@ mod platform {
 
 #[cfg(target_os = "macos")]
 mod platform {
-    use anyhow::{bail, Result};
+    use anyhow::{Result, bail};
     use std::path::{Path, PathBuf};
 
     pub fn shortcuts(_app: &Path, _remove: bool, _desktop: bool, _start_menu: bool) -> Result<Vec<PathBuf>> {

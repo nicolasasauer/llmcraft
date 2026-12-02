@@ -2,7 +2,7 @@
 //! (z. B. der von LM Studio), ohne etwas zu kopieren.
 
 use crate::{ModelEntry, ModelState};
-use llmc_core::{paths, Fact};
+use llmc_core::{Fact, paths};
 use std::path::{Path, PathBuf};
 
 /// Ist das der erste Teil (oder eine ungeteilte Datei)? Projektoren zählen nicht.

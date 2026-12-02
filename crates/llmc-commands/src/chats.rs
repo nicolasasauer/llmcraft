@@ -166,7 +166,14 @@ impl ChatStore {
         let millis = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
         let n = self.counter.fetch_add(1, Ordering::Relaxed);
         let t = now();
-        Chat { id: format!("{millis:x}-{:04x}", n & 0xffff), title: String::new(), model: model.to_string(), created: t, updated: t, messages: Vec::new() }
+        Chat {
+            id: format!("{millis:x}-{:04x}", n & 0xffff),
+            title: String::new(),
+            model: model.to_string(),
+            created: t,
+            updated: t,
+            messages: Vec::new(),
+        }
     }
 
     fn write(&self, chat: &Chat) -> Result<(), String> {
@@ -269,7 +276,14 @@ mod tests {
         let store = ChatStore::open(dir.path());
         let mut chat = store.new_chat("llmcraft/test");
         chat.messages.push(StoredMessage::user("hello"));
-        chat.messages.push(StoredMessage { role: Role::Assistant, text: "half an".into(), reasoning: String::new(), metrics: None, error: None, state: MessageState::Streaming });
+        chat.messages.push(StoredMessage {
+            role: Role::Assistant,
+            text: "half an".into(),
+            reasoning: String::new(),
+            metrics: None,
+            error: None,
+            state: MessageState::Streaming,
+        });
         store.save(&mut chat).unwrap();
 
         let reopened = ChatStore::open(dir.path());

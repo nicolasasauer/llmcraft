@@ -315,7 +315,8 @@ Aufbau wie in den anderen Crafts: links Struktur (Sessions, Wissen, Tools), in d
 - **Tool-Calling kleiner Modelle** ist oft unzuverlässig. Gegenmittel: Grammatik-geführte Ausgabe, Eval-Anzeige pro Modell, einfache Tool-Schemata.
 - **Modell-Lizenzen** sind uneinheitlich (Llama, Gemma, Apache, MIT). Die Lizenzanzeige ist Pflicht, eine Rechtsprüfung wird nicht ersetzt.
 - **Name:** „LLM Craft“ ist eindeutig, passt aber sprachlich weniger zu PhotoCraft oder WordCraft. Alternativen: *ModelCraft*, *ThinkCraft*, *ChatCraft*.
-- **Offen:** Welcher UI-Stack wird in der Suite genutzt, und gibt es gemeinsame Crates (Befehlsregister, MCP-Server, Theme), die LLM Craft übernehmen kann? Das sollte man vor dem Start in den Repos von `storytold` prüfen.
+- **UI-Stack und gemeinsame Crates:** geklärt. LLM Craft nutzt aus `storytold/craft-libs` das Craft-Framework (`craft`), `craft-mcp-server` und `craft-mcp` (Roots), `craft-settings`, `craft-atomic` und `craft-i18n`. Die Regeln für Craft-Repos stehen in `AGENTS.md`.
+- **Offen:** die KI-Schicht der Suite (`craft-ai-core`, `craft-ai`). Ihre Spezifikation sieht einen lokalen GGUF-Provider vor; `llmc-infer` könnte dieser Provider sein, und LLM Craft sollte sich dort als Verbindung eintragen. Das braucht eine Absprache mit den Maintainern.
 
 ## 12. Nächste Schritte
 

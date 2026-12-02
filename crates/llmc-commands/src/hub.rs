@@ -160,7 +160,8 @@ pub async fn pull_plan(ctx: &Ctx, args: &PullArgs) -> Result<PullPlan, CmdError>
     let Some(first) = variant.files.first() else {
         return Err(CmdError::not_found(format!("{} has no files", args.repo)));
     };
-    let header = ctx.hub.remote_header(&args.repo, &first.path).await.map_err(|e| CmdError::failed(format!("the GGUF header cannot be read: {e}")))?;
+    let header =
+        ctx.hub.remote_header(&args.repo, &first.path).await.map_err(|e| CmdError::failed(format!("the GGUF header cannot be read: {e}")))?;
     let summary = header.summary();
     let hw = hw_snapshot().await?;
     let fit = estimate(&summary, variant.total_size(), llmc_engine::DEFAULT_CONTEXT, KvType::default(), &hw);
@@ -171,7 +172,10 @@ pub async fn pull_plan(ctx: &Ctx, args: &PullArgs) -> Result<PullPlan, CmdError>
 pub async fn pull_planned(ctx: &Ctx, plan: PullPlan, force: bool) -> Result<PullResult, CmdError> {
     let PullPlan { variant, fit, .. } = plan;
     if fit.verdict == Verdict::TooLarge && !force {
-        return Err(CmdError::new(ErrorKind::Unsupported, "the model fits neither graphics memory nor main memory; pass force to download it anyway"));
+        return Err(CmdError::new(
+            ErrorKind::Unsupported,
+            "the model fits neither graphics memory nor main memory; pass force to download it anyway",
+        ));
     }
     let total = variant.total_size();
     let mut before = 0u64;

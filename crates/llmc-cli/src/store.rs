@@ -209,7 +209,13 @@ pub fn commands(json: bool) -> Result<i32> {
     }
     let rows: Vec<Vec<String>> = specs
         .iter()
-        .map(|s| vec![s.id.to_string(), serde_json::to_value(s.effect).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default(), s.title.to_string()])
+        .map(|s| {
+            vec![
+                s.id.to_string(),
+                serde_json::to_value(s.effect).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default(),
+                s.title.to_string(),
+            ]
+        })
         .collect();
     ui::table(&[t("Command"), t("Effect"), t("Title")], &rows);
     println!();

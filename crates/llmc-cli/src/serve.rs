@@ -16,13 +16,13 @@
 //! * Trennt der Client die Verbindung, endet die Rechnung (mit und ohne Stream).
 
 use crate::ui;
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::Args;
 use futures_util::StreamExt;
 use llmc_core::{ChatMessage, ChatRequest, Event, LoadOptions, Role, Sampling};
 use llmc_engine::Engine;
 use llmc_l10n::{fp, t};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -152,21 +152,14 @@ async fn read_request(s: &mut TcpStream) -> Result<Option<Request>> {
     let mut parts = first.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
     let path = parts.next().unwrap_or("").to_string();
-    let headers: Vec<(String, String)> = lines
-        .filter_map(|l| l.split_once(':').map(|(k, v)| (k.trim().to_string(), v.trim().to_string())))
-        .collect();
-    let len: usize = headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
-        .and_then(|(_, v)| v.parse().ok())
-        .unwrap_or(0);
+    let headers: Vec<(String, String)> = lines.filter_map(|l| l.split_once(':').map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))).collect();
+    let len: usize = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-length")).and_then(|(_, v)| v.parse().ok()).unwrap_or(0);
     if len > MAX_BODY {
         bail!("the request is too large");
     }
     let mut body = buf[head_end + 4..].to_vec();
     // Manche Clients (curl bei größeren Anfragen) warten auf diese Zusage, bevor sie den Rumpf senden.
-    let expects_continue =
-        headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("expect") && v.eq_ignore_ascii_case("100-continue"));
+    let expects_continue = headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("expect") && v.eq_ignore_ascii_case("100-continue"));
     if expects_continue && body.len() < len {
         s.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
         s.flush().await?;
@@ -193,10 +186,7 @@ async fn respond(s: &mut TcpStream, status: u16, body: &Value) -> Result<()> {
         405 => "Method Not Allowed",
         _ => "Internal Server Error",
     };
-    let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        text.len()
-    );
+    let head = format!("HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", text.len());
     s.write_all(head.as_bytes()).await?;
     s.write_all(text.as_bytes()).await?;
     s.flush().await?;
@@ -223,11 +213,8 @@ async fn handle(mut s: TcpStream, state: Arc<State>) -> Result<()> {
         ("GET", "/health") => respond(&mut s, 200, &json!({"status": "ok"})).await,
         ("GET", "/v1/models") => {
             let list = state.engine.list().await;
-            let data: Vec<Value> = list
-                .models
-                .iter()
-                .map(|m| json!({"id": m.full_name(), "object": "model", "created": 0, "owned_by": m.backend}))
-                .collect();
+            let data: Vec<Value> =
+                list.models.iter().map(|m| json!({"id": m.full_name(), "object": "model", "created": 0, "owned_by": m.backend})).collect();
             respond(&mut s, 200, &json!({"object": "list", "data": data})).await
         }
         ("POST", "/v1/chat/completions") => chat(&mut s, &state, &req.body).await,
@@ -256,10 +243,9 @@ fn parse_chat(body: &[u8], ctx: Option<u32>) -> Result<(String, ChatRequest, boo
     let stop: Vec<String> = match &v["stop"] {
         Value::Null => Vec::new(),
         Value::String(s) => vec![s.clone()],
-        Value::Array(a) => a
-            .iter()
-            .map(|x| x.as_str().map(str::to_string).ok_or("stop must be a string or a list of strings"))
-            .collect::<Result<_, _>>()?,
+        Value::Array(a) => {
+            a.iter().map(|x| x.as_str().map(str::to_string).ok_or("stop must be a string or a list of strings")).collect::<Result<_, _>>()?
+        }
         _ => return Err("stop must be a string or a list of strings".into()),
     };
     if stop.len() > MAX_STOP {

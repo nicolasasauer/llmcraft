@@ -1,10 +1,10 @@
 //! Adapter für einen laufenden Ollama-Server.
 
 use crate::sse::Lines;
-use crate::{http, Backend, BackendHealth, ModelEntry, ModelState};
+use crate::{Backend, BackendHealth, ModelEntry, ModelState, http};
 use async_trait::async_trait;
 use llmc_core::{ChatRequest, Event, Fact, GpuMode, Metrics, Phase, Role};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::time::Instant;
 use tokio::sync::mpsc;
@@ -32,10 +32,7 @@ impl Ollama {
     /// Geladene Modelle: Name → Eintrag aus `/api/ps`.
     async fn loaded(&self) -> Result<HashMap<String, Value>, String> {
         let ps = self.get_json("/api/ps").await?;
-        Ok(ps["models"]
-            .as_array()
-            .map(|a| a.iter().filter_map(|m| Some((m["name"].as_str()?.to_string(), m.clone()))).collect())
-            .unwrap_or_default())
+        Ok(ps["models"].as_array().map(|a| a.iter().filter_map(|m| Some((m["name"].as_str()?.to_string(), m.clone()))).collect()).unwrap_or_default())
     }
 }
 
@@ -44,19 +41,11 @@ fn normalize_host(raw: &str) -> String {
     if raw.is_empty() {
         return "http://127.0.0.1:11434".into();
     }
-    let with_scheme = if raw.starts_with("http://") || raw.starts_with("https://") {
-        raw.to_string()
-    } else {
-        format!("http://{raw}")
-    };
+    let with_scheme = if raw.starts_with("http://") || raw.starts_with("https://") { raw.to_string() } else { format!("http://{raw}") };
     // 0.0.0.0 ist eine Lausch-Adresse, keine Zieladresse.
     let fixed = with_scheme.replace("://0.0.0.0", "://127.0.0.1");
     let has_port = fixed.rsplit_once(':').is_some_and(|(_, p)| p.chars().all(|c| c.is_ascii_digit()));
-    if has_port {
-        fixed
-    } else {
-        format!("{fixed}:11434")
-    }
+    if has_port { fixed } else { format!("{fixed}:11434") }
 }
 
 fn caps(m: &Value) -> Option<Vec<String>> {
@@ -138,14 +127,12 @@ impl Backend for Ollama {
         // Denkschritte: Ollama liefert `thinking` nur auf Anforderung; ein
         // Reasoning-Modell antwortet sonst mit leerem Inhalt.
         let mut think = req.think;
-        if think.is_none() {
-            if let Ok(info) = self.http.post(format!("{}/api/show", self.base)).json(&json!({"model": req.model})).send().await {
-                if let Ok(v) = info.json::<Value>().await {
-                    if caps(&v).is_some_and(|c| c.iter().any(|x| x == "thinking")) {
-                        think = Some(true);
-                    }
-                }
-            }
+        if think.is_none()
+            && let Ok(info) = self.http.post(format!("{}/api/show", self.base)).json(&json!({"model": req.model})).send().await
+            && let Ok(v) = info.json::<Value>().await
+            && caps(&v).is_some_and(|c| c.iter().any(|x| x == "thinking"))
+        {
+            think = Some(true);
         }
 
         let mut options = serde_json::Map::new();
@@ -207,10 +194,7 @@ impl Backend for Ollama {
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
-            let msg = serde_json::from_str::<Value>(&text)
-                .ok()
-                .and_then(|v| v["error"].as_str().map(str::to_owned))
-                .unwrap_or(text);
+            let msg = serde_json::from_str::<Value>(&text).ok().and_then(|v| v["error"].as_str().map(str::to_owned)).unwrap_or(text);
             let _ = tx.send(Event::Error { message: format!("Ollama: HTTP {status}: {msg}") }).await;
             return;
         }
@@ -250,11 +234,7 @@ impl Backend for Ollama {
                         first = Some(Instant::now());
                         let _ = tx.send(Event::status(Phase::Generating)).await;
                     }
-                    let ev = if reasoning {
-                        Event::Reasoning { text: t.to_string() }
-                    } else {
-                        Event::Delta { text: t.to_string() }
-                    };
+                    let ev = if reasoning { Event::Reasoning { text: t.to_string() } } else { Event::Delta { text: t.to_string() } };
                     if tx.send(ev).await.is_err() {
                         return;
                     }

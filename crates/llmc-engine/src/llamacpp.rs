@@ -6,12 +6,12 @@
 //! Der Server bleibt für Folgefragen mit denselben Ladeoptionen am Leben und
 //! wird beim Beenden gestoppt.
 
-use crate::sse::{base_metrics, pump_openai};
 use crate::local::local_models;
-use crate::{http, Backend, BackendHealth, ModelEntry, ModelState, DEFAULT_CONTEXT};
+use crate::sse::{base_metrics, pump_openai};
+use crate::{Backend, BackendHealth, DEFAULT_CONTEXT, ModelEntry, ModelState, http};
 use async_trait::async_trait;
-use llmc_core::{paths, ChatRequest, Event, Fact, GpuMode, Phase, Role};
-use serde_json::{json, Value};
+use llmc_core::{ChatRequest, Event, Fact, GpuMode, Phase, Role, paths};
+use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{Mutex, mpsc};
 
 const LOAD_TIMEOUT: Duration = Duration::from_secs(600);
 
@@ -85,10 +85,12 @@ impl LlamaCpp {
 
         // Die letzten Logzeilen behalten, um bei einem Abbruch den Grund zu nennen.
         let log = Arc::new(StdMutex::new(VecDeque::with_capacity(40)));
-        for stream in [child.stderr.take().map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
-                       child.stdout.take().map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>)]
-            .into_iter()
-            .flatten()
+        for stream in [
+            child.stderr.take().map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
+            child.stdout.take().map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
+        ]
+        .into_iter()
+        .flatten()
         {
             let log = log.clone();
             tokio::spawn(async move {
@@ -147,13 +149,7 @@ fn find_binary() -> (Option<PathBuf>, String) {
             }
         }
     }
-    (
-        None,
-        format!(
-            "weder LLMCRAFT_LLAMA_SERVER gesetzt noch {} oder PATH enthält {exe}",
-            paths::home().join("bin").display()
-        ),
-    )
+    (None, format!("weder LLMCRAFT_LLAMA_SERVER gesetzt noch {} oder PATH enthält {exe}", paths::home().join("bin").display()))
 }
 
 fn free_port() -> std::io::Result<u16> {

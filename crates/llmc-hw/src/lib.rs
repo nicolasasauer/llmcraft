@@ -30,9 +30,7 @@ impl Gpu {
     pub fn vram_free_bytes(&self) -> Fact<u64> {
         match (self.vram_total_bytes.get(), self.vram_used_bytes.get()) {
             (Some(t), Some(u)) => Fact::known(t.saturating_sub(*u)),
-            (Some(_), None) => Fact::unknown(
-                self.vram_used_bytes.note.clone().unwrap_or_else(|| "Belegung nicht auslesbar".into()),
-            ),
+            (Some(_), None) => Fact::unknown(self.vram_used_bytes.note.clone().unwrap_or_else(|| "Belegung nicht auslesbar".into())),
             _ => Fact::unknown("Grafikspeicher nicht auslesbar"),
         }
     }

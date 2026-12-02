@@ -1,6 +1,6 @@
 //! Kleine Helfer für die JSON-Schemata der Befehlsparameter.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 /// Objekt mit diesen Eigenschaften, den Pflichtfeldern und keinen weiteren.
 pub fn object(props: Value, required: &[&str]) -> Value {

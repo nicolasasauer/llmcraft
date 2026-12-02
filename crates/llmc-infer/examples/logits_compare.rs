@@ -6,18 +6,13 @@
 // Prüfwerkzeug, kein Produktcode: ein Abbruch mit Meldung ist hier das gewünschte Verhalten.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-
 use llmc_infer::Model;
 use std::path::Path;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let model = Model::load(Path::new(&args[1])).expect("Modell");
-    let reference: Vec<f32> = std::fs::read(&args[2])
-        .expect("Referenz")
-        .chunks_exact(4)
-        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
-        .collect();
+    let reference: Vec<f32> = std::fs::read(&args[2]).expect("Referenz").chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
     let tokens: Vec<u32> = args[3..].iter().map(|s| s.parse().unwrap()).collect();
     let nv = model.cfg.n_vocab;
 

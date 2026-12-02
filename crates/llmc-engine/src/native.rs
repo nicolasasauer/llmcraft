@@ -6,7 +6,7 @@
 //! sodass nur die neue Nachricht gerechnet werden muss.
 
 use crate::local::local_models;
-use crate::{Backend, BackendHealth, ModelEntry, ModelState, DEFAULT_CONTEXT};
+use crate::{Backend, BackendHealth, DEFAULT_CONTEXT, ModelEntry, ModelState};
 use async_trait::async_trait;
 use llmc_core::{ChatRequest, Event, Fact, GpuMode, Metrics, Phase, Role};
 use llmc_infer::{GenEvent, GenerateParams, Msg, SamplerConfig, Session};
@@ -80,13 +80,13 @@ impl Backend for Native {
 
     async fn models(&self) -> Result<Vec<ModelEntry>, String> {
         let mut list = tokio::task::spawn_blocking(|| local_models("llmcraft")).await.map_err(|e| e.to_string())?;
-        if let Ok(guard) = self.status.lock() {
-            if let Some((path, ctx)) = guard.as_ref() {
-                for m in list.iter_mut().filter(|m| m.path.as_deref() == Some(path.as_path())) {
-                    m.state = ModelState::Loaded;
-                    m.context_length = Fact::known(*ctx as u64);
-                    m.vram_bytes = Fact::unsupported("die eigene Engine rechnet auf der CPU");
-                }
+        if let Ok(guard) = self.status.lock()
+            && let Some((path, ctx)) = guard.as_ref()
+        {
+            for m in list.iter_mut().filter(|m| m.path.as_deref() == Some(path.as_path())) {
+                m.state = ModelState::Loaded;
+                m.context_length = Fact::known(*ctx as u64);
+                m.vram_bytes = Fact::unsupported("die eigene Engine rechnet auf der CPU");
             }
         }
         Ok(list)
@@ -172,10 +172,7 @@ fn run(
         send(Event::status_note(Phase::LoadingModel, note));
         let session = Session::load(&path, ctx)?;
         if session.context() < ctx {
-            send(Event::status_note(
-                Phase::LoadingModel,
-                format!("Kontext auf {} Tokens begrenzt (Trainingslänge des Modells)", session.context()),
-            ));
+            send(Event::status_note(Phase::LoadingModel, format!("Kontext auf {} Tokens begrenzt (Trainingslänge des Modells)", session.context())));
         }
         if let Some(pre) = &session.tokenizer.pre_unknown {
             send(Event::status_note(
@@ -250,11 +247,7 @@ fn run(
     let computed = stats.prompt_tokens - stats.reused_tokens;
     m.prompt_tokens_per_second = if stats.prompt_ms > 0.0 && computed > 0 {
         let v = computed as f64 / (stats.prompt_ms / 1000.0);
-        if stats.reused_tokens > 0 {
-            Fact::known_with_note(v, format!("{} Tokens aus dem Cache", stats.reused_tokens))
-        } else {
-            Fact::known(v)
-        }
+        if stats.reused_tokens > 0 { Fact::known_with_note(v, format!("{} Tokens aus dem Cache", stats.reused_tokens)) } else { Fact::known(v) }
     } else {
         Fact::unknown("Prompt kam ganz aus dem Cache")
     };

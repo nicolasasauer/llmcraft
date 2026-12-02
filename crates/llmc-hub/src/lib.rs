@@ -8,7 +8,7 @@
 //! Für geschützte Repos wird `HF_TOKEN` als Bearer-Token mitgeschickt.
 
 use futures_util::StreamExt;
-use llmc_gguf::{parse_header, quant_from_filename, GgufError, GgufHeader};
+use llmc_gguf::{GgufError, GgufHeader, parse_header, quant_from_filename};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -131,9 +131,7 @@ impl Hub {
             return Ok(resp);
         }
         let hint = match status.as_u16() {
-            401 | 403 if self.token.is_none() => {
-                " – das Repo ist evtl. geschützt: Zugang auf huggingface.co freischalten und HF_TOKEN setzen".into()
-            }
+            401 | 403 if self.token.is_none() => " – das Repo ist evtl. geschützt: Zugang auf huggingface.co freischalten und HF_TOKEN setzen".into(),
             401 | 403 => " – HF_TOKEN hat keinen Zugriff auf dieses Repo".into(),
             404 => " – Repo oder Datei gibt es nicht".into(),
             _ => String::new(),
@@ -171,11 +169,7 @@ impl Hub {
         let files = entries
             .into_iter()
             .filter(|e| e.kind == "file" && e.path.to_ascii_lowercase().ends_with(".gguf"))
-            .map(|e| RemoteFile {
-                size: e.lfs.as_ref().map(|l| l.size).unwrap_or(e.size),
-                sha256: e.lfs.map(|l| l.oid),
-                path: e.path,
-            })
+            .map(|e| RemoteFile { size: e.lfs.as_ref().map(|l| l.size).unwrap_or(e.size), sha256: e.lfs.map(|l| l.oid), path: e.path })
             .collect();
         Ok(group_variants(repo, files))
     }
@@ -205,10 +199,7 @@ impl Hub {
             match parse_header(&buf) {
                 Err(GgufError::NeedMore(need)) => {
                     if need > MAX_HEADER_BYTES {
-                        return Err(HubError::Other(format!(
-                            "GGUF-Kopf größer als {} MiB – abgebrochen",
-                            MAX_HEADER_BYTES / 1024 / 1024
-                        )));
+                        return Err(HubError::Other(format!("GGUF-Kopf größer als {} MiB – abgebrochen", MAX_HEADER_BYTES / 1024 / 1024)));
                     }
                     want = need.max(buf.len() * 2).min(MAX_HEADER_BYTES);
                 }
@@ -219,21 +210,15 @@ impl Hub {
 
     /// Lädt eine Datei nach `dest`. Ein vorhandenes `dest.part` wird fortgesetzt.
     /// `progress(geladen, gesamt)` wird laufend aufgerufen.
-    pub async fn download(
-        &self,
-        repo: &str,
-        file: &RemoteFile,
-        dest: &Path,
-        mut progress: impl FnMut(u64, u64),
-    ) -> Result<PathBuf> {
+    pub async fn download(&self, repo: &str, file: &RemoteFile, dest: &Path, mut progress: impl FnMut(u64, u64)) -> Result<PathBuf> {
         if let Some(parent) = dest.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
-        if let Ok(meta) = tokio::fs::metadata(dest).await {
-            if meta.len() == file.size {
-                progress(file.size, file.size);
-                return Ok(dest.to_path_buf());
-            }
+        if let Ok(meta) = tokio::fs::metadata(dest).await
+            && meta.len() == file.size
+        {
+            progress(file.size, file.size);
+            return Ok(dest.to_path_buf());
         }
         let part = part_path(dest);
         let mut have = tokio::fs::metadata(&part).await.map(|m| m.len()).unwrap_or(0);
@@ -269,10 +254,7 @@ impl Hub {
         }
 
         if have != file.size {
-            return Err(HubError::Other(format!(
-                "Download unvollständig ({have} von {} Bytes) – erneut starten setzt fort",
-                file.size
-            )));
+            return Err(HubError::Other(format!("Download unvollständig ({have} von {} Bytes) – erneut starten setzt fort", file.size)));
         }
         if let Some(expected) = &file.sha256 {
             let actual = sha256_file(&part).await?;
@@ -361,16 +343,8 @@ pub fn part_path(dest: &Path) -> PathBuf {
 pub fn validate_repo(repo: &str) -> Result<()> {
     let parts: Vec<&str> = repo.split('/').collect();
     let ok = parts.len() == 2
-        && parts.iter().all(|p| {
-            !p.is_empty()
-                && !p.starts_with('.')
-                && p.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
-        });
-    if ok {
-        Ok(())
-    } else {
-        Err(HubError::Other(format!("ungültiger Repo-Name {repo:?} (erwartet: besitzer/name)")))
-    }
+        && parts.iter().all(|p| !p.is_empty() && !p.starts_with('.') && p.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)));
+    if ok { Ok(()) } else { Err(HubError::Other(format!("ungültiger Repo-Name {repo:?} (erwartet: besitzer/name)"))) }
 }
 
 async fn sha256_file(path: &Path) -> Result<String> {
@@ -419,17 +393,12 @@ fn group_variants(repo: &str, files: Vec<RemoteFile>) -> Vec<Variant> {
         }
     }
     let mut out: Vec<Variant> = groups
-        .into_iter()
-        .map(|(_, mut parts)| {
+        .into_values()
+        .map(|mut parts| {
             parts.sort_by_key(|(p, _)| *p);
             let files: Vec<RemoteFile> = parts.into_iter().map(|(_, f)| f).collect();
             let name = files[0].path.rsplit('/').next().unwrap_or(&files[0].path).to_ascii_lowercase();
-            Variant {
-                repo: repo.to_string(),
-                quant: quant_from_filename(&files[0].path),
-                auxiliary: auxiliary_kind(&name).map(str::to_owned),
-                files,
-            }
+            Variant { repo: repo.to_string(), quant: quant_from_filename(&files[0].path), auxiliary: auxiliary_kind(&name).map(str::to_owned), files }
         })
         .collect();
     out.sort_by_key(|v| (v.auxiliary.is_some(), v.total_size()));

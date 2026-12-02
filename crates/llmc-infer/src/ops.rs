@@ -4,7 +4,7 @@
 // Eines der Module, in denen `unsafe` erlaubt ist (siehe AGENTS.md).
 #![allow(unsafe_code)]
 
-use crate::quant::{decode_row, dequantize_row, dot_f32, dot_scaled, kernel, Acts, GgmlType, Kernel};
+use crate::quant::{Acts, GgmlType, Kernel, decode_row, dequantize_row, dot_f32, dot_scaled, kernel};
 use rayon::prelude::*;
 use std::cell::RefCell;
 

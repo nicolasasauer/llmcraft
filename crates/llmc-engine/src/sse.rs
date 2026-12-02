@@ -61,11 +61,7 @@ pub(crate) struct StreamTail {
 /// Liest einen OpenAI-kompatiblen SSE-Strom (`data: {…}`), schickt Deltas und
 /// Denkschritte und gibt am Ende Nutzungsdaten zurück. Phasen `Generating`
 /// werden beim ersten Token gemeldet; `first_token` hält den Zeitpunkt fest.
-pub(crate) async fn pump_openai(
-    resp: reqwest::Response,
-    tx: &mpsc::Sender<Event>,
-    first_token: &mut Option<Instant>,
-) -> Result<StreamTail, String> {
+pub(crate) async fn pump_openai(resp: reqwest::Response, tx: &mpsc::Sender<Event>, first_token: &mut Option<Instant>) -> Result<StreamTail, String> {
     let mut lines = Lines::new(resp);
     let mut tail = StreamTail::default();
     while let Some(line) = lines.next().await? {
@@ -100,11 +96,7 @@ pub(crate) async fn pump_openai(
                 *first_token = Some(Instant::now());
                 let _ = tx.send(Event::status(Phase::Generating)).await;
             }
-            let ev = if is_reasoning {
-                Event::Reasoning { text: text.to_string() }
-            } else {
-                Event::Delta { text: text.to_string() }
-            };
+            let ev = if is_reasoning { Event::Reasoning { text: text.to_string() } } else { Event::Delta { text: text.to_string() } };
             if tx.send(ev).await.is_err() {
                 return Err("Empfänger beendet".into());
             }

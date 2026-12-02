@@ -5,8 +5,8 @@
 //! Mistral, SmolLM …), Qwen 2/2.5/3, Phi-3 und Gemma 1/2/3.
 
 use crate::gguf::{GgufFile, TensorRef};
-use crate::ops::{gelu, matmul, rms_norm, rms_norm_rows, silu, softmax, QMatrix, Rope};
-use crate::quant::{dequantize_row, Acts, GgmlType};
+use crate::ops::{QMatrix, Rope, gelu, matmul, rms_norm, rms_norm_rows, silu, softmax};
+use crate::quant::{Acts, GgmlType, dequantize_row};
 use rayon::prelude::*;
 use std::path::Path;
 
@@ -51,10 +51,7 @@ impl Config {
     fn from_gguf(g: &GgufFile) -> Result<Self, String> {
         let arch = g.str("general.architecture").ok_or("general.architecture fehlt")?.to_string();
         if !SUPPORTED_ARCHS.contains(&arch.as_str()) {
-            return Err(format!(
-                "Architektur {arch:?} kann die eigene Engine noch nicht rechnen (unterstützt: {})",
-                SUPPORTED_ARCHS.join(", ")
-            ));
+            return Err(format!("Architektur {arch:?} kann die eigene Engine noch nicht rechnen (unterstützt: {})", SUPPORTED_ARCHS.join(", ")));
         }
         let k = |key: &str| format!("{arch}.{key}");
         let req = |key: &str| g.u64(&k(key)).map(|v| v as usize).ok_or_else(|| format!("{} fehlt", k(key)));
@@ -97,21 +94,13 @@ impl Config {
 
         // Gemma 2/3: 27B skaliert mit der Einbettungsbreite statt der Kopfbreite.
         let big_gemma = (arch == "gemma2" && n_layer == 46) || (arch == "gemma3" && n_layer == 62);
-        let attn_scale = if big_gemma {
-            1.0 / ((n_embd / n_head) as f32).sqrt()
-        } else {
-            1.0 / (head_dim_k as f32).sqrt()
-        };
+        let attn_scale = if big_gemma { 1.0 / ((n_embd / n_head) as f32).sqrt() } else { 1.0 / (head_dim_k as f32).sqrt() };
 
         // Phi-3: Die Dateien tragen ein Fenster, das llama.cpp bewusst nicht anwendet
         // (die Angabe der Konverter ist unzuverlässig). Gemma 2: Vorgabe 4096.
         let swa_window = match arch.as_str() {
             "phi3" => None,
-            _ => g
-                .u64(&k("attention.sliding_window"))
-                .map(|v| v as usize)
-                .or(gemma2.then_some(4096))
-                .filter(|&w| w > 0),
+            _ => g.u64(&k("attention.sliding_window")).map(|v| v as usize).or(gemma2.then_some(4096)).filter(|&w| w > 0),
         };
         let mut swa_layers = vec![false; n_layer];
         if let Some(_w) = swa_window {
@@ -160,14 +149,8 @@ impl Config {
             act: if gemma { Act::Gelu } else { Act::Silu },
             attn_scale,
             // Gemma 2 hat die Deckelung auch dann, wenn die Schlüssel fehlen (Vorgaben wie llama.cpp).
-            attn_softcap: gemma2
-                .then(|| g.f64(&k("attn_logit_softcapping")).map(|v| v as f32).unwrap_or(50.0))
-                .filter(|&v| v > 0.0),
-            final_softcap: g
-                .f64(&k("final_logit_softcapping"))
-                .map(|v| v as f32)
-                .or(gemma2.then_some(30.0))
-                .filter(|&v| v > 0.0),
+            attn_softcap: gemma2.then(|| g.f64(&k("attn_logit_softcapping")).map(|v| v as f32).unwrap_or(50.0)).filter(|&v| v > 0.0),
+            final_softcap: g.f64(&k("final_logit_softcapping")).map(|v| v as f32).or(gemma2.then_some(30.0)).filter(|&v| v > 0.0),
             swa_window,
             swa_layers,
             arch,
@@ -260,11 +243,7 @@ impl Model {
             }
         };
         let opt = |name: &str| -> Result<Option<TensorRef>, String> {
-            if file.tensors.contains_key(name) || file.unsupported.iter().any(|(n, _)| n == name) {
-                t(name).map(Some)
-            } else {
-                Ok(None)
-            }
+            if file.tensors.contains_key(name) || file.unsupported.iter().any(|(n, _)| n == name) { t(name).map(Some) } else { Ok(None) }
         };
         let vecf = |tr: &TensorRef| -> Vec<f32> {
             let mut v = vec![0f32; tr.elements()];
@@ -335,11 +314,7 @@ impl Model {
             let (wq, wk, wv) = if wqkv.is_some() {
                 (None, None, None)
             } else {
-                (
-                    Some(mat(&p("attn_q.weight"), qd, d)?),
-                    Some(mat(&p("attn_k.weight"), kd, d)?),
-                    Some(mat(&p("attn_v.weight"), vd, d)?),
-                )
+                (Some(mat(&p("attn_q.weight"), qd, d)?), Some(mat(&p("attn_k.weight"), kd, d)?), Some(mat(&p("attn_v.weight"), vd, d)?))
             };
             let gate = opt_mat(&p("ffn_gate.weight"), ff, d)?;
             // Ohne eigenes Gate stecken Gate und Up in einer Matrix (Phi-3).
@@ -370,8 +345,7 @@ impl Model {
         // Ein Bias, den die Rechnung nicht kennt, würde stillschweigend fehlen
         // und die Ergebnisse verfälschen: lieber ablehnen.
         let used = used.into_inner();
-        let mut stray: Vec<&String> =
-            file.tensors.keys().filter(|k| k.ends_with(".bias") && !used.contains(*k)).collect();
+        let mut stray: Vec<&String> = file.tensors.keys().filter(|k| k.ends_with(".bias") && !used.contains(*k)).collect();
         stray.sort();
         if let Some(name) = stray.first() {
             return Err(format!("Tensor {name} wird von der eigenen Engine noch nicht berücksichtigt"));
@@ -410,7 +384,13 @@ impl Model {
             let chunks: Vec<&[u32]> = tokens.chunks(BATCH).collect();
             for (ci, chunk) in chunks.iter().enumerate() {
                 let last = ci + 1 == chunks.len();
-                let want = if all { Some(true) } else if last { Some(false) } else { None };
+                let want = if all {
+                    Some(true)
+                } else if last {
+                    Some(false)
+                } else {
+                    None
+                };
                 if let Some(l) = self.forward_batch(chunk, cache, want)? {
                     if all {
                         out.extend(l);

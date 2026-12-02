@@ -136,10 +136,7 @@ impl<'a> Cursor<'a> {
 
     fn len(&mut self, what: &str) -> Result<usize, GgufError> {
         let n = self.u64()?;
-        usize::try_from(n)
-            .ok()
-            .filter(|&n| n < (1 << 40))
-            .ok_or_else(|| GgufError::Corrupt(format!("unplausible Länge {n} bei {what}")))
+        usize::try_from(n).ok().filter(|&n| n < (1 << 40)).ok_or_else(|| GgufError::Corrupt(format!("unplausible Länge {n} bei {what}")))
     }
 
     fn string(&mut self) -> Result<String, GgufError> {
@@ -192,8 +189,7 @@ impl<'a> Cursor<'a> {
                     self.skip_string()?;
                 }
             } else {
-                let size = scalar_size(elem)
-                    .ok_or_else(|| GgufError::Corrupt(format!("unbekannter Array-Typ {elem}")))?;
+                let size = scalar_size(elem).ok_or_else(|| GgufError::Corrupt(format!("unbekannter Array-Typ {elem}")))?;
                 if keep {
                     numbers.push(self.scalar(elem)?.as_f64().unwrap_or(0.0));
                 } else {
@@ -207,11 +203,7 @@ impl<'a> Cursor<'a> {
                 }
             }
         }
-        Ok(Value::Array(ArrayValue {
-            len,
-            numbers: (keep && elem != 8).then_some(numbers),
-            strings: (keep && elem == 8).then_some(strings),
-        }))
+        Ok(Value::Array(ArrayValue { len, numbers: (keep && elem != 8).then_some(numbers), strings: (keep && elem == 8).then_some(strings) }))
     }
 }
 
@@ -219,8 +211,8 @@ fn scalar_size(ty: u32) -> Option<usize> {
     Some(match ty {
         0 | 1 | 7 => 1,
         2 | 3 => 2,
-        4 | 5 | 6 => 4,
-        10 | 11 | 12 => 8,
+        4..=6 => 4,
+        10..=12 => 8,
         _ => return None,
     })
 }

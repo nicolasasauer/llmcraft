@@ -103,7 +103,9 @@ pub async fn info(ctx: &Ctx, a: TargetArgs, json: bool) -> Result<i32> {
 pub async fn fit(ctx: &Ctx, a: TargetArgs, f: FitArgs, json: bool) -> Result<i32> {
     let args = llmc_commands::FitArgs { target: a.target, quant: a.quant, file: a.file, context_length: Some(f.ctx), kv: Some(f.kv.clone()) };
     // Kopf und Schätzung in einem Befehl; den Namen liefert `model.info` aus demselben Kopf.
-    let info = llmc_commands::info(ctx, llmc_commands::TargetArgs { target: args.target.clone(), quant: args.quant.clone(), file: args.file.clone() }).await?;
+    let info =
+        llmc_commands::info(ctx, llmc_commands::TargetArgs { target: args.target.clone(), quant: args.quant.clone(), file: args.file.clone() })
+            .await?;
     let r = llmc_commands::fit(ctx, args).await?;
     if json {
         ui::print_json(&r)?;
@@ -115,7 +117,8 @@ pub async fn fit(ctx: &Ctx, a: TargetArgs, f: FitArgs, json: bool) -> Result<i32
     row(t("Weights"), human_bytes(rep.weights_bytes));
     row(
         t("KV cache"),
-        rep.kv_cache_bytes.explain(|b| fp("{size} ({n} tokens, {kv})", &[("size", &human_bytes(*b)), ("n", &r.context_length.to_string()), ("kv", &f.kv)])),
+        rep.kv_cache_bytes
+            .explain(|b| fp("{size} ({n} tokens, {kv})", &[("size", &human_bytes(*b)), ("n", &r.context_length.to_string()), ("kv", &f.kv)])),
     );
     row(t("Buffers"), rep.overhead_bytes.explain(|b| human_bytes(*b)));
     row(t("Total"), rep.total_bytes.explain(|b| human_bytes(*b)));

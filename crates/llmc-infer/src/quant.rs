@@ -159,11 +159,7 @@ fn rd_f16(b: &[u8], at: usize) -> f32 {
 /// 6-Bit-Skala und -Minimum eines Unterblocks von Q4_K/Q5_K.
 #[inline(always)]
 fn scale_min_k4(j: usize, s: &[u8]) -> (u8, u8) {
-    if j < 4 {
-        (s[j] & 63, s[j + 4] & 63)
-    } else {
-        ((s[j + 4] & 0x0f) | ((s[j - 4] >> 6) << 4), (s[j + 4] >> 4) | ((s[j] >> 6) << 4))
-    }
+    if j < 4 { (s[j] & 63, s[j + 4] & 63) } else { ((s[j + 4] & 0x0f) | ((s[j - 4] >> 6) << 4), (s[j + 4] >> 4) | ((s[j] >> 6) << 4)) }
 }
 
 /// Bringt eine quantisierte Zeile in die gemeinsame Form. `q` hat so viele
@@ -191,17 +187,9 @@ type BlockFn<const BB: usize, const BL: usize> = fn(&[u8; BB], &mut [i8; BL], &m
 /// Läuft über die Blöcke einer Zeile. Feste Größen, damit der Compiler
 /// keine Grenzprüfungen braucht und vektorisieren kann.
 #[inline(always)]
-fn blocks<const BB: usize, const BL: usize>(
-    row: &[u8],
-    q: &mut [i8],
-    sc: &mut [f32],
-    mn: &mut [f32],
-    f: BlockFn<BB, BL>,
-) {
+fn blocks<const BB: usize, const BL: usize>(row: &[u8], q: &mut [i8], sc: &mut [f32], mn: &mut [f32], f: BlockFn<BB, BL>) {
     let g = BL / 16;
-    for (((blk, q), sc), mn) in
-        row.chunks_exact(BB).zip(q.chunks_exact_mut(BL)).zip(sc.chunks_exact_mut(g)).zip(mn.chunks_exact_mut(g))
-    {
+    for (((blk, q), sc), mn) in row.chunks_exact(BB).zip(q.chunks_exact_mut(BL)).zip(sc.chunks_exact_mut(g)).zip(mn.chunks_exact_mut(g)) {
         // chunks_exact liefert genau BB bzw. BL Werte; die Umwandlung gelingt immer.
         if let (Ok(blk), Ok(q)) = (blk.try_into(), q.try_into()) {
             f(blk, q, sc, mn);
@@ -605,8 +593,7 @@ unsafe fn dot_scaled_neon(q: &[i8], sc: &[f32], aq: &[i8], ad: &[f32]) -> f32 {
     // mindestens `nb * 32`, `sc` `nb * 2` und `ad` `nb` Werte haben; alle Zugriffe bleiben darin.
     unsafe {
         use std::arch::aarch64::{
-            vaddq_f32, vaddq_s32, vaddvq_f32, vcvtq_f32_s32, vdupq_n_f32, vfmaq_n_f32, vget_high_s8, vget_low_s8, vld1q_s8, vmull_s8,
-            vpaddlq_s16,
+            vaddq_f32, vaddq_s32, vaddvq_f32, vcvtq_f32_s32, vdupq_n_f32, vfmaq_n_f32, vget_high_s8, vget_low_s8, vld1q_s8, vmull_s8, vpaddlq_s16,
         };
         let nb = q.len() / 32;
         let qp = q.as_ptr();
@@ -620,14 +607,8 @@ unsafe fn dot_scaled_neon(q: &[i8], sc: &[f32], aq: &[i8], ad: &[f32]) -> f32 {
             let x0 = vld1q_s8(ap.add(b * 32));
             let w1 = vld1q_s8(qp.add(b * 32 + 16));
             let x1 = vld1q_s8(ap.add(b * 32 + 16));
-            let s0 = vaddq_s32(
-                vpaddlq_s16(vmull_s8(vget_low_s8(w0), vget_low_s8(x0))),
-                vpaddlq_s16(vmull_s8(vget_high_s8(w0), vget_high_s8(x0))),
-            );
-            let s1 = vaddq_s32(
-                vpaddlq_s16(vmull_s8(vget_low_s8(w1), vget_low_s8(x1))),
-                vpaddlq_s16(vmull_s8(vget_high_s8(w1), vget_high_s8(x1))),
-            );
+            let s0 = vaddq_s32(vpaddlq_s16(vmull_s8(vget_low_s8(w0), vget_low_s8(x0))), vpaddlq_s16(vmull_s8(vget_high_s8(w0), vget_high_s8(x0))));
+            let s1 = vaddq_s32(vpaddlq_s16(vmull_s8(vget_low_s8(w1), vget_low_s8(x1))), vpaddlq_s16(vmull_s8(vget_high_s8(w1), vget_high_s8(x1))));
             acc0 = vfmaq_n_f32(acc0, vcvtq_f32_s32(s0), *sc.get_unchecked(2 * b) * d);
             acc1 = vfmaq_n_f32(acc1, vcvtq_f32_s32(s1), *sc.get_unchecked(2 * b + 1) * d);
         }
@@ -642,9 +623,9 @@ unsafe fn dot_scaled_avx2(q: &[i8], sc: &[f32], aq: &[i8], ad: &[f32]) -> f32 {
     // mindestens `nb * 32`, `sc` `nb * 2` und `ad` `nb` Werte haben; alle Zugriffe bleiben darin.
     unsafe {
         use std::arch::x86_64::{
-            __m256i, _mm_add_ps, _mm_add_ss, _mm_cvtss_f32, _mm_movehl_ps, _mm_set1_ps, _mm_shuffle_ps, _mm256_add_ps,
-            _mm256_castps256_ps128, _mm256_cvtepi32_ps, _mm256_extractf128_ps, _mm256_fmadd_ps, _mm256_loadu_si256,
-            _mm256_madd_epi16, _mm256_maddubs_epi16, _mm256_set1_epi16, _mm256_setr_m128, _mm256_setzero_ps, _mm256_sign_epi8,
+            __m256i, _mm_add_ps, _mm_add_ss, _mm_cvtss_f32, _mm_movehl_ps, _mm_set1_ps, _mm_shuffle_ps, _mm256_add_ps, _mm256_castps256_ps128,
+            _mm256_cvtepi32_ps, _mm256_extractf128_ps, _mm256_fmadd_ps, _mm256_loadu_si256, _mm256_madd_epi16, _mm256_maddubs_epi16,
+            _mm256_set1_epi16, _mm256_setr_m128, _mm256_setzero_ps, _mm256_sign_epi8,
         };
         let nb = q.len() / 32;
         let ones = _mm256_set1_epi16(1);
@@ -661,10 +642,7 @@ unsafe fn dot_scaled_avx2(q: &[i8], sc: &[f32], aq: &[i8], ad: &[f32]) -> f32 {
             let p32 = _mm256_madd_epi16(p16, ones);
             // Untere Hälfte: Gruppe 2b, obere: Gruppe 2b+1.
             let d = *ad.get_unchecked(b);
-            let s = _mm256_setr_m128(
-                _mm_set1_ps(*sc.get_unchecked(2 * b) * d),
-                _mm_set1_ps(*sc.get_unchecked(2 * b + 1) * d),
-            );
+            let s = _mm256_setr_m128(_mm_set1_ps(*sc.get_unchecked(2 * b) * d), _mm_set1_ps(*sc.get_unchecked(2 * b + 1) * d));
             if b & 1 == 0 {
                 acc0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p32), s, acc0);
             } else {

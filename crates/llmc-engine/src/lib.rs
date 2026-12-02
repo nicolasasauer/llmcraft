@@ -109,14 +109,7 @@ pub struct ListResult {
 
 impl Engine {
     pub fn with_defaults() -> Self {
-        Self {
-            backends: vec![
-                Box::new(Native::new()),
-                Box::new(LlamaCpp::from_env()),
-                Box::new(Ollama::from_env()),
-                Box::new(LmStudio::from_env()),
-            ],
-        }
+        Self { backends: vec![Box::new(Native::new()), Box::new(LlamaCpp::from_env()), Box::new(Ollama::from_env()), Box::new(LmStudio::from_env())] }
     }
 
     pub fn backends(&self) -> impl Iterator<Item = &dyn Backend> {
@@ -148,20 +141,17 @@ impl Engine {
         let list = self.list().await;
         if let Some((prefix, rest)) = name.split_once('/') {
             // Alte Namen `llamacpp/…` laufen ohne llama-server über die eigene Engine.
-            if prefix == "llamacpp" && !list.models.iter().any(|m| m.backend == "llamacpp") {
-                if let Some(m) = list.models.iter().find(|m| m.backend == NATIVE && m.id.eq_ignore_ascii_case(rest)) {
-                    return Ok(m.clone());
-                }
+            if prefix == "llamacpp"
+                && !list.models.iter().any(|m| m.backend == "llamacpp")
+                && let Some(m) = list.models.iter().find(|m| m.backend == NATIVE && m.id.eq_ignore_ascii_case(rest))
+            {
+                return Ok(m.clone());
             }
             if let Some(b) = self.backends.iter().find(|b| b.id() == prefix) {
-                return list
-                    .models
-                    .into_iter()
-                    .find(|m| m.backend == b.id() && m.id.eq_ignore_ascii_case(rest))
-                    .ok_or_else(|| {
-                        let err = list.errors.iter().find(|(id, _)| id == prefix).map(|(_, e)| format!(" ({e})"));
-                        format!("{prefix} kennt kein Modell {rest:?}{}", err.unwrap_or_default())
-                    });
+                return list.models.into_iter().find(|m| m.backend == b.id() && m.id.eq_ignore_ascii_case(rest)).ok_or_else(|| {
+                    let err = list.errors.iter().find(|(id, _)| id == prefix).map(|(_, e)| format!(" ({e})"));
+                    format!("{prefix} kennt kein Modell {rest:?}{}", err.unwrap_or_default())
+                });
             }
         }
         let exact: Vec<&ModelEntry> = list.models.iter().filter(|m| m.id.eq_ignore_ascii_case(name)).collect();
@@ -174,18 +164,14 @@ impl Engine {
         // Dieselbe Datei kann über mehrere Backends erreichbar sein; ohne
         // Präfix gewinnt die eigene Engine.
         let native: Vec<&&ModelEntry> = candidates.iter().filter(|m| m.backend == NATIVE).collect();
-        let same_file = native.len() == 1
-            && candidates.iter().all(|m| m.backend == NATIVE || (m.path.is_some() && m.path == native[0].path));
+        let same_file = native.len() == 1 && candidates.iter().all(|m| m.backend == NATIVE || (m.path.is_some() && m.path == native[0].path));
         if same_file {
             return Ok((**native[0]).clone());
         }
         match candidates.as_slice() {
             [one] => Ok((*one).clone()),
             [] => Err(format!("kein Modell passt zu {name:?} – `llmcraft-cli models` zeigt alle")),
-            many => Err(format!(
-                "{name:?} ist mehrdeutig: {}",
-                many.iter().map(|m| m.full_name()).collect::<Vec<_>>().join(", ")
-            )),
+            many => Err(format!("{name:?} ist mehrdeutig: {}", many.iter().map(|m| m.full_name()).collect::<Vec<_>>().join(", "))),
         }
     }
 
@@ -231,10 +217,7 @@ impl Engine {
             futures_util::join!(fut, pump);
         };
         // Treiber und Ausgabe zu einem Strom verbinden.
-        futures_util::stream::select(
-            futures_util::stream::once(driver).filter_map(|_| async { None }),
-            tokio_stream_from(out_rx),
-        )
+        futures_util::stream::select(futures_util::stream::once(driver).filter_map(|_| async { None }), tokio_stream_from(out_rx))
     }
 
     pub async fn shutdown(&self) {
@@ -249,10 +232,7 @@ fn tokio_stream_from(rx: mpsc::Receiver<Event>) -> impl futures_util::Stream<Ite
 }
 
 pub(crate) fn http() -> reqwest::Client {
-    reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(3))
-        .build()
-        .unwrap_or_default()
+    reqwest::Client::builder().connect_timeout(Duration::from_secs(3)).build().unwrap_or_default()
 }
 
 /// Antwort eines Adapters, dessen Server gar nicht läuft. Für optionale
@@ -260,11 +240,7 @@ pub(crate) fn http() -> reqwest::Client {
 pub(crate) const NOT_RUNNING: &str = "läuft nicht";
 
 pub(crate) fn request_error(e: reqwest::Error) -> String {
-    if e.is_connect() {
-        NOT_RUNNING.to_string()
-    } else {
-        e.to_string()
-    }
+    if e.is_connect() { NOT_RUNNING.to_string() } else { e.to_string() }
 }
 
 /// Millisekunden seit `start`.

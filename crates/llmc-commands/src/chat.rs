@@ -252,7 +252,13 @@ pub async fn chat(ctx: &Ctx, args: ChatArgs) -> Result<ChatResult, CmdError> {
                 if let Some(r) = &mut recording {
                     r.finish(MessageState::Complete, Some(metrics.clone()), None)?;
                 }
-                return Ok(ChatResult { model: model.full_name(), answer, reasoning: (!reasoning.is_empty()).then_some(reasoning), metrics, chat: chat_id });
+                return Ok(ChatResult {
+                    model: model.full_name(),
+                    answer,
+                    reasoning: (!reasoning.is_empty()).then_some(reasoning),
+                    metrics,
+                    chat: chat_id,
+                });
             }
             Event::Error { message } => {
                 if let Some(r) = &mut recording {
@@ -326,7 +332,14 @@ mod tests {
 
     #[test]
     fn a_stored_chat_leaves_failed_and_interrupted_answers_out_of_the_prompt() {
-        let failed = StoredMessage { role: Role::Assistant, text: "half".into(), reasoning: "thought".into(), metrics: None, error: None, state: MessageState::Interrupted };
+        let failed = StoredMessage {
+            role: Role::Assistant,
+            text: "half".into(),
+            reasoning: "thought".into(),
+            metrics: None,
+            error: None,
+            state: MessageState::Interrupted,
+        };
         let chat = Chat {
             id: "a".into(),
             title: String::new(),

@@ -61,7 +61,12 @@ impl HwSnapshot {
             },
             None => {
                 let note = format!("no GPU found: {}", gpus.note.clone().unwrap_or_default());
-                HwSnapshot { gpu: None, vram_total: Fact::unknown(note.clone()), vram_free: Fact::unknown(note), ram_available: memory.available_bytes.clone() }
+                HwSnapshot {
+                    gpu: None,
+                    vram_total: Fact::unknown(note.clone()),
+                    vram_free: Fact::unknown(note),
+                    ram_available: memory.available_bytes.clone(),
+                }
             }
         }
     }
@@ -142,7 +147,11 @@ pub async fn resolve(ctx: &Ctx, t: &TargetArgs) -> Result<Resolved, CmdError> {
         Some(p) => local(ctx, p).await,
         None => Err(CmdError::new(
             crate::ErrorKind::Unsupported,
-            format!("{} is managed by {}, whose file LLM Craft cannot read. A GGUF file or a Hugging Face repo works.", entry.full_name(), entry.backend),
+            format!(
+                "{} is managed by {}, whose file LLM Craft cannot read. A GGUF file or a Hugging Face repo works.",
+                entry.full_name(),
+                entry.backend
+            ),
         )),
     }
 }

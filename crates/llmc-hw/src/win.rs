@@ -7,16 +7,16 @@
 // Eines der Module, in denen `unsafe` erlaubt ist (siehe AGENTS.md).
 #![allow(unsafe_code)]
 
-use crate::{vendor_name, Gpu, GpuReport, Memory};
+use crate::{Gpu, GpuReport, Memory, vendor_name};
 use llmc_core::Fact;
 use std::collections::HashMap;
-use windows::core::{w, PCWSTR};
-use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_NOT_FOUND};
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_NOT_FOUND, IDXGIFactory1};
 use windows::Win32::System::Performance::{
-    PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW, PdhOpenQueryW,
-    PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_LARGE, PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA,
+    PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_LARGE, PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA, PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData,
+    PdhGetFormattedCounterArrayW, PdhOpenQueryW,
 };
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows::core::{PCWSTR, w};
 
 struct Adapter {
     name: String,
@@ -44,12 +44,7 @@ fn adapters() -> Result<Vec<Adapter>, String> {
         let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
         let name = String::from_utf16_lossy(&desc.Description[..len]).trim().to_string();
         let luid = format!("luid_0x{:08x}_0x{:08x}", desc.AdapterLuid.HighPart as u32, desc.AdapterLuid.LowPart);
-        out.push(Adapter {
-            name,
-            vendor: vendor_name(desc.VendorId),
-            vram_total: desc.DedicatedVideoMemory as u64,
-            luid,
-        });
+        out.push(Adapter { name, vendor: vendor_name(desc.VendorId), vram_total: desc.DedicatedVideoMemory as u64, luid });
     }
     Ok(out)
 }
@@ -131,11 +126,7 @@ pub fn gpus() -> GpuReport {
     let gpus = adapters
         .into_iter()
         .map(|a| Gpu {
-            vram_total_bytes: if a.vram_total > 0 {
-                Fact::known(a.vram_total)
-            } else {
-                Fact::unknown("DXGI meldet keinen eigenen Grafikspeicher")
-            },
+            vram_total_bytes: if a.vram_total > 0 { Fact::known(a.vram_total) } else { Fact::unknown("DXGI meldet keinen eigenen Grafikspeicher") },
             vram_used_bytes: lookup(&dedicated, &a.luid),
             shared_used_bytes: lookup(&shared, &a.luid),
             name: a.name,

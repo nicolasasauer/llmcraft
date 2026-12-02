@@ -68,10 +68,7 @@ pub async fn run(ctx: &Ctx, json: bool) -> Result<i32> {
     ui::section(t("Memory"));
     ui::ok(&fp(
         "Main memory: {free} free of {total}",
-        &[
-            ("free", &report.memory.available_bytes.explain(|b| human_bytes(*b))),
-            ("total", &report.memory.total_bytes.show(|b| human_bytes(*b))),
-        ],
+        &[("free", &report.memory.available_bytes.explain(|b| human_bytes(*b))), ("total", &report.memory.total_bytes.show(|b| human_bytes(*b)))],
     ));
 
     ui::section(t("Models"));

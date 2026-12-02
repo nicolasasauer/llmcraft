@@ -5,10 +5,9 @@
 // Prüfwerkzeug, kein Produktcode: ein Abbruch mit Meldung ist hier das gewünschte Verhalten.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-
 mod common;
 
-use common::{golden_tokens, tiny_model, Faults, TempFile, VARIANTS};
+use common::{Faults, TempFile, VARIANTS, golden_tokens, tiny_model};
 use llmc_infer::{GenEvent, GenerateParams, Model, Msg, Role, SamplerConfig, Session, StopReason};
 
 /// Kleinste Kosinus-Ähnlichkeit je Position und größte Abweichung in Streuungen der Referenz.
@@ -116,11 +115,7 @@ fn broken_files_are_rejected_at_load() {
 }
 
 fn greedy(max_tokens: usize) -> GenerateParams {
-    GenerateParams {
-        sampler: SamplerConfig { temperature: 0.0, ..Default::default() },
-        max_tokens: Some(max_tokens),
-        ..Default::default()
-    }
+    GenerateParams { sampler: SamplerConfig { temperature: 0.0, ..Default::default() }, max_tokens: Some(max_tokens), ..Default::default() }
 }
 
 fn answer(s: &mut Session, msgs: &[Msg], p: &GenerateParams) -> (String, llmc_infer::Stats) {

@@ -10,11 +10,7 @@ fn color_enabled() -> bool {
 }
 
 fn paint(code: &str, s: &str) -> String {
-    if color_enabled() {
-        format!("\x1b[{code}m{s}\x1b[0m")
-    } else {
-        s.to_string()
-    }
+    if color_enabled() { format!("\x1b[{code}m{s}\x1b[0m") } else { s.to_string() }
 }
 
 pub fn dim(s: &str) -> String {

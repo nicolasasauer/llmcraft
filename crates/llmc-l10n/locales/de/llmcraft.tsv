@@ -6,53 +6,29 @@ action	Search	Suchen
 	Library	Bibliothek
 	Chat	Chat
 	System	System
-	Area	Bereich
-	{used} of {total} VRAM	{used} von {total} VRAM
-	{size} in system RAM	{size} im System-RAM
 	When graphics memory runs out, the driver puts the rest into main memory. A model there is much slower.	Reicht der Grafikspeicher nicht, legt der Treiber den Rest im Arbeitsspeicher ab. Ein Modell dort ist deutlich langsamer.
-	Reading the GPU…	GPU wird gelesen…
-	RAM: {free} free	RAM: {free} frei
-	My models	Meine Modelle
 	Refresh	Aktualisieren
 	Filter	Filter
 	Filter models	Modelle filtern
 	{backend} cannot be reached: {reason}	{backend} nicht erreichbar: {reason}
-	{size} · {quant} · {disk} · context {context}	{size} · {quant} · {disk} · Kontext {context}
 	loaded	geladen
-	No models yet. Search Hugging Face on the right and download one.	Noch keine Modelle. Rechts auf Hugging Face suchen und eines laden.
 	No model matches the filter.	Kein Modell passt zum Filter.
 	Search	Suche
-	e.g. qwen3, gemma, mistral	z. B. qwen3, gemma, mistral
-	← Back to the search results	← Zurück zu den Suchergebnissen
-	Search GGUF models, check their files and download them.	GGUF-Modelle suchen, Dateien prüfen und herunterladen.
-	No hits.	Keine Treffer.
-	{downloads} downloads · {likes} likes	{downloads} Downloads · {likes} Likes
 	gated	geschützt
 	Request access on huggingface.co and store a token under System.	Zugang auf huggingface.co freischalten und unter System ein Token hinterlegen.
 	Files	Dateien
 	{n} tokens	{n} Tokens
-	{name} · {architecture} · context up to {context}	{name} · {architecture} · Kontext bis {context}
 	The GGUF header cannot be read, so there is no hardware check: {reason}	GGUF-Kopf nicht lesbar, daher kein Hardware-Check: {reason}
 	Context	Kontext
-	{gpu}: {free} free	{gpu}: {free} frei
-	no GPU found	keine GPU erkannt
-	Total {size}	Gesamt {size}
 	Download	Laden
 	Downloads	Downloads
-	{file} – {have} of {total}	{file} – {have} von {total}
-	done	fertig
-	Your own GGUF files (built-in engine)	Eigene GGUF-Dateien (eigene Engine)
-	Through llama-server (optional)	Über llama-server (optional)
-	Others	Weitere
 	Backends	Backends
 	Check again	Neu prüfen
 	ready	bereit
 	optional	optional
-	missing	fehlt
 	Hardware	Hardware
 	no GPU found: {reason}	keine GPU erkannt: {reason}
 	inference GPU	Inferenz-GPU
-	{total} VRAM, {used} in use, {shared} in system RAM · source: {source}	{total} VRAM, {used} belegt, {shared} im System-RAM · Quelle: {source}
 	Main memory: {free} free of {total}	Arbeitsspeicher: {free} frei von {total}
 	Folders	Ordner
 	Model folder: {path}	Modellordner: {path}
@@ -71,7 +47,6 @@ action	Search	Suchen
 	Remove token	Token entfernen
 	the keychain cannot be read: {reason}	Schlüsselbund nicht lesbar: {reason}
 	Hugging Face token	Hugging-Face-Token
-	for gated repos such as Llama or Gemma	für geschützte Repos wie Llama oder Gemma
 	Store in keychain	Im Schlüsselbund ablegen
 	Language	Sprache
 	like the system	wie das System
@@ -79,26 +54,15 @@ action	Search	Suchen
 	Model	Modell
 	Chats	Chats
 	New chat	Neuer Chat
-	Chats are stored here once you send a message.	Chats werden hier gespeichert, sobald du eine Nachricht sendest.
 	Untitled chat	Chat ohne Titel
-	Open	Öffnen
-	Delete	Löschen
-	Choose a model at the top, or click “Chat” in the library.	Oben ein Modell wählen oder in der Bibliothek auf „Chatten“ klicken.
 	Message	Nachricht
-	Message to the model	Nachricht an das Modell
 	Stop	Stopp
 	Send	Senden
 	Settings	Einstellungen
 	System prompt	System-Prompt
-	Temperature: {value}	Temperatur: {value}
 	default	Vorgabe
-	automatic	automatisch
-	everything on the GPU	alles auf die GPU
 	CPU only	nur CPU
 	GPU	GPU
-	up to the model	je nach Modell
-	on	an
-	off	aus
 	Reasoning	Denkschritte
 	LM Studio takes context and GPU only when it loads a model; the request will be refused.	LM Studio übernimmt Kontext und GPU nur beim Laden; die Anfrage wird abgelehnt.
 	The built-in engine computes on the CPU for now.	Die eigene Engine rechnet derzeit auf der CPU.
@@ -211,3 +175,105 @@ action	Search	Suchen
 	too large	zu groß
 	not estimable	nicht abschätzbar
 	{model} (not installed)	{model} (nicht installiert)
+	Discover	Entdecken
+	Local language models	Lokale Sprachmodelle
+	Graphics memory	Grafikspeicher
+	no GPU	keine GPU
+	{size} free	{size} frei
+	Main memory	Arbeitsspeicher
+	Reading the hardware…	Hardware wird gelesen…
+	{backend} {version} ready	{backend} {version} bereit
+	Checking the backends…	Backends werden geprüft…
+	{size} of VRAM in system RAM	{size} VRAM im System-RAM
+	other	anderes
+	Back to the results	Zurück zu den Ergebnissen
+	Find GGUF models on Hugging Face, check them and download them	GGUF-Modelle auf Hugging Face finden, prüfen und herunterladen
+	Search a model, e.g. qwen3, gemma, mistral	Modell suchen, z. B. qwen3, gemma, mistral
+	Popular:	Beliebt:
+	What would you like to try?	Was möchtest du ausprobieren?
+	Search for a model. LLM Craft shows for every file whether it fits your graphics memory, and recommends the best quantization for your hardware.	Suche nach einem Modell. LLM Craft zeigt zu jeder Datei, ob sie in deinen Grafikspeicher passt, und empfiehlt die beste Quantisierung für deine Hardware.
+	The search failed: {reason}	Suche fehlgeschlagen: {reason}
+	{n} hits	{n} Treffer
+	No GGUF repos found. Another search term?	Keine GGUF-Repos gefunden. Ein anderer Suchbegriff?
+	Reading the files and the model header…	Dateien und Modellkopf werden gelesen…
+	by {owner}	von {owner}
+	context up to {n}	Kontext bis {n}
+	Planned context length	Geplante Kontextlänge
+	Graphics card	Grafikkarte
+	{gpu} · {free} free	{gpu} · {free} frei
+	no GPU found – models run on the CPU	keine GPU erkannt – Modelle laufen auf der CPU
+	{have} of {total} · {percent} %	{have} von {total} · {percent} %
+	done · {size}	fertig · {size}
+	Hide finished ones	Erledigte ausblenden
+	Auxiliary file: {kind}	Hilfsdatei: {kind}
+	Needs {size}	Bedarf {size}
+	Recommended	Empfohlen
+	The largest quantization that fits your graphics memory	Die größte Quantisierung, die in deinen Grafikspeicher passt
+	{n} million	{n} Mio.
+	{n} thousand	{n} Tsd.
+	No models on this computer yet	Noch keine Modelle auf diesem Rechner
+	1 model on this computer	1 Modell auf diesem Rechner
+	{n} models on this computer	{n} Modelle auf diesem Rechner
+	Reading the models…	Modelle werden gelesen…
+	No models yet	Noch keine Modelle
+	Download a GGUF model from Hugging Face, or start Ollama or LM Studio – their models appear here by themselves.	Lade ein GGUF-Modell von Hugging Face herunter oder starte Ollama bzw. LM Studio – deren Modelle erscheinen hier automatisch.
+	Discover models	Modelle entdecken
+	All	Alle
+	Backend	Backend
+	{backend} is not running – its models are missing from the list.	{backend} läuft nicht – seine Modelle fehlen in der Liste.
+	{backends} are not running – their models are missing from the list.	{backends} laufen nicht – ihre Modelle fehlen in der Liste.
+	Details under System	Details unter System
+	In memory, answers at once	Im Speicher, antwortet sofort
+	{n} context	{n} Kontext
+	reasons	denkt
+	tools	Werkzeuge
+	Backends, hardware and folders – what LLM Craft finds on this computer	Backends, Hardware und Ordner – was LLM Craft auf diesem Rechner vorfindet
+	Where the models come from and what runs them	Woher die Modelle kommen und wer sie ausführt
+	not available	nicht verfügbar
+	Graphics and main memory, read every two seconds	Grafik- und Arbeitsspeicher, alle zwei Sekunden gelesen
+	No GPU found. {reason}	Keine GPU erkannt. {reason}
+	for models	für Modelle
+	The card with the most graphics memory of its own	Die Karte mit dem meisten eigenen Grafikspeicher
+	{used} of {total} in use	{used} von {total} belegt
+	{size} moved to system RAM	{size} im System-RAM ausgelagert
+	Source: {source}	Quelle: {source}
+	{free} free of {total}	{free} frei von {total}
+	Where models, chats and settings are kept	Wo Modelle, Chats und Einstellungen liegen
+	Your models	Eigene Modelle
+	Also used	Mitgenutzt
+	Where models are downloaded from; a token opens gated repos such as Llama or Gemma	Von dort kommen die Modelle; ein Token öffnet geschützte Repos wie Llama oder Gemma
+	The language of the interface	Die Sprache der Oberfläche
+	Copy	Kopieren
+	Every chat is stored on this computer.	Jeder Chat wird auf diesem Rechner gespeichert.
+	Chats appear here once you send a message.	Chats erscheinen hier, sobald du eine Nachricht sendest.
+	Delete this chat	Diesen Chat löschen
+	No model to chat with yet	Noch kein Modell zum Chatten
+	Download a model under “Discover”, or start Ollama or LM Studio. Everything runs locally; nothing leaves your computer.	Lade auf „Entdecken“ ein Modell herunter oder starte Ollama bzw. LM Studio. Alles läuft lokal, nichts verlässt deinen Rechner.
+	Which model would you like to talk to?	Mit welchem Modell möchtest du sprechen?
+	Everything runs locally on your computer – nothing leaves it.	Alles läuft lokal auf deinem Rechner – nichts verlässt ihn.
+	All {n} models in the library	Alle {n} Modelle in der Bibliothek
+	Ask a question or take one of the suggestions. The answer is made on your computer.	Stell eine Frage oder nimm einen der Vorschläge. Die Antwort entsteht auf deinem Rechner.
+	Message to the model…	Nachricht an das Modell…
+	Enter sends · Shift+Enter starts a new line	Enter sendet · Shift+Enter für eine neue Zeile
+	They apply from the next message on.	Gelten ab der nächsten Nachricht.
+	e.g. “Answer briefly.”	z. B. „Antworte knapp und auf Deutsch.“
+	Answer style	Antwortstil
+	Precise	Präzise
+	Balanced	Ausgewogen
+	Creative	Kreativ
+	Automatic	Automatisch
+	On	An
+	Off	Aus
+	Loading and hardware	Laden und Hardware
+	the model's default	Vorgabe des Modells
+	Context length	Kontextlänge
+	Everything on the GPU	Alles auf die GPU
+	Reasoning · {n} characters	Denkschritte · {n} Zeichen
+	Explain something	Erkläre mir etwas
+	Explain in simple words what quantization means for language models.	Erkläre mir in einfachen Worten, was Quantisierung bei Sprachmodellen bedeutet.
+	Write for me	Schreibe für mich
+	Write a short, friendly email that moves a meeting to next week.	Schreibe eine kurze, freundliche E-Mail, mit der ich ein Treffen auf nächste Woche verschiebe.
+	Help with code	Hilf beim Code
+	Write a Rust function that checks whether a word is a palindrome, with tests.	Schreibe eine Rust-Funktion, die prüft, ob ein Wort ein Palindrom ist, mit Tests.
+	Summarize	Fasse zusammen
+	Summarize the most important differences between RAM and VRAM in three bullet points.	Fasse die wichtigsten Unterschiede zwischen RAM und VRAM in drei Stichpunkten zusammen.

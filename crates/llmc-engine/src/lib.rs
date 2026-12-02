@@ -199,6 +199,11 @@ impl Engine {
         let (tx, mut rx) = mpsc::channel::<Event>(256);
         let (out_tx, out_rx) = mpsc::channel::<Event>(256);
         let fut = async move {
+            // Unsinnige Werte nicht erst ans Backend schicken.
+            if let Err(message) = req.sampling.validate() {
+                let _ = tx.send(Event::Error { message }).await;
+                return;
+            }
             match backend {
                 Some(b) => {
                     let _ = tx.send(Event::status(llmc_core::Phase::Queued)).await;

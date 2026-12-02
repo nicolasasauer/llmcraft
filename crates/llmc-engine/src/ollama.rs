@@ -3,7 +3,7 @@
 use crate::sse::{role_name, Lines};
 use crate::{http, Backend, BackendHealth, ModelEntry, ModelState};
 use async_trait::async_trait;
-use llmc_core::{tool_name_for, ChatMessage, ChatRequest, Event, Fact, GpuMode, Metrics, Phase, ToolCall, ToolDef};
+use llmc_core::{tool_name_for, ChatMessage, ChatRequest, Event, Fact, GpuMode, Metrics, Phase, Sampling, ToolCall, ToolDef};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::time::Instant;
@@ -148,23 +148,7 @@ impl Backend for Ollama {
             }
         }
 
-        let mut options = serde_json::Map::new();
-        let s = &req.sampling;
-        if let Some(t) = s.temperature {
-            options.insert("temperature".into(), json!(t));
-        }
-        if let Some(p) = s.top_p {
-            options.insert("top_p".into(), json!(p));
-        }
-        if let Some(n) = s.max_tokens {
-            options.insert("num_predict".into(), json!(n));
-        }
-        if let Some(seed) = s.seed {
-            options.insert("seed".into(), json!(seed));
-        }
-        if !s.stop.is_empty() {
-            options.insert("stop".into(), json!(s.stop));
-        }
+        let mut options = sampling_options(&req.sampling);
         if let Some(c) = req.load.context_length {
             options.insert("num_ctx".into(), json!(c));
         }
@@ -366,5 +350,44 @@ mod tests {
         assert_eq!(normalize_host("0.0.0.0"), "http://127.0.0.1:11434");
         assert_eq!(normalize_host("0.0.0.0:11500"), "http://127.0.0.1:11500");
         assert_eq!(normalize_host("https://gpu.local/"), "https://gpu.local:11434");
+    }
+}
+
+/// Sampling-Felder in Ollamas `options` (Namen wie im Modelfile).
+fn sampling_options(s: &Sampling) -> serde_json::Map<String, Value> {
+    let mut m = serde_json::Map::new();
+    let mut put = |k: &str, v: Option<Value>| {
+        if let Some(v) = v {
+            m.insert(k.into(), v);
+        }
+    };
+    put("temperature", s.temperature.map(|x| json!(x)));
+    put("top_p", s.top_p.map(|x| json!(x)));
+    put("top_k", s.top_k.map(|x| json!(x)));
+    put("min_p", s.min_p.map(|x| json!(x)));
+    put("repeat_penalty", s.repeat_penalty.map(|x| json!(x)));
+    put("repeat_last_n", s.repeat_last_n.map(|x| json!(x)));
+    put("num_predict", s.max_tokens.map(|x| json!(x)));
+    put("seed", s.seed.map(|x| json!(x)));
+    put("stop", (!s.stop.is_empty()).then(|| json!(s.stop)));
+    m
+}
+
+#[cfg(test)]
+mod sampling_tests {
+    use super::sampling_options;
+    use llmc_core::Sampling;
+    use serde_json::json;
+
+    #[test]
+    fn option_names() {
+        let s = Sampling { top_k: Some(20), min_p: Some(0.1), repeat_penalty: Some(1.1), repeat_last_n: Some(32), max_tokens: Some(5), ..Default::default() };
+        let m = sampling_options(&s);
+        assert_eq!(m["top_k"], json!(20));
+        assert_eq!(m["min_p"], json!(0.1f32));
+        assert_eq!(m["repeat_penalty"], json!(1.1f32));
+        assert_eq!(m["repeat_last_n"], json!(32));
+        assert_eq!(m["num_predict"], json!(5));
+        assert!(!m.contains_key("max_tokens"));
     }
 }

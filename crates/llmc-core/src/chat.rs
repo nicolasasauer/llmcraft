@@ -108,15 +108,48 @@ pub struct LoadOptions {
     pub gpu: GpuMode,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// Sampling-Parameter. `None` heißt immer: Vorgabe des Backends.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Sampling {
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
+    /// Nur die k wahrscheinlichsten Tokens; 0 = aus.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_k: Option<u32>,
+    /// Tokens unter diesem Anteil der höchsten Wahrscheinlichkeit fallen weg; 0 = aus.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_p: Option<f32>,
+    /// Wiederholungsstrafe wie bei llama.cpp; 1 = aus.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat_penalty: Option<f32>,
+    /// So viele letzte Tokens zählen für die Wiederholungsstrafe; 0 = aus.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat_last_n: Option<u32>,
     pub max_tokens: Option<u32>,
     pub seed: Option<u64>,
     /// Texte, bei denen die Antwort endet (höchstens einige wenige).
     #[serde(default)]
     pub stop: Vec<String>,
+}
+
+impl Sampling {
+    /// Prüft die Grenzen. `Err` nennt den Grund, für Fehlermeldungen und HTTP 400.
+    pub fn validate(&self) -> Result<(), String> {
+        fn check(name: &str, v: Option<f32>, ok: impl Fn(f32) -> bool, range: &str) -> Result<(), String> {
+            match v {
+                Some(x) if !x.is_finite() || !ok(x) => Err(format!("{name} muss {range} sein, nicht {x}")),
+                _ => Ok(()),
+            }
+        }
+        check("temperature", self.temperature, |x| x >= 0.0, "≥ 0")?;
+        check("top_p", self.top_p, |x| (0.0..=1.0).contains(&x), "zwischen 0 und 1")?;
+        check("min_p", self.min_p, |x| (0.0..=1.0).contains(&x), "zwischen 0 und 1")?;
+        check("repeat_penalty", self.repeat_penalty, |x| x > 0.0 && x <= 10.0, "größer als 0 und höchstens 10 (1 = aus)")?;
+        if self.max_tokens == Some(0) {
+            return Err("max_tokens muss mindestens 1 sein".into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -260,5 +293,30 @@ mod tests {
         );
         let bare: ToolDef = serde_json::from_str(r#"{"name":"g"}"#).unwrap();
         assert_eq!(bare.parameters["type"], "object");
+    }
+
+    #[test]
+    fn sampling_bounds() {
+        assert!(Sampling::default().validate().is_ok());
+        let ok = Sampling { temperature: Some(0.0), top_p: Some(1.0), top_k: Some(0), min_p: Some(0.0), repeat_penalty: Some(1.1), repeat_last_n: Some(0), ..Default::default() };
+        assert!(ok.validate().is_ok());
+        for bad in [
+            Sampling { temperature: Some(-0.1), ..Default::default() },
+            Sampling { temperature: Some(f32::NAN), ..Default::default() },
+            Sampling { top_p: Some(1.5), ..Default::default() },
+            Sampling { min_p: Some(-0.01), ..Default::default() },
+            Sampling { repeat_penalty: Some(0.0), ..Default::default() },
+            Sampling { max_tokens: Some(0), ..Default::default() },
+        ] {
+            assert!(bad.validate().is_err(), "{bad:?}");
+        }
+        assert!(Sampling { min_p: Some(2.0), ..Default::default() }.validate().unwrap_err().contains("min_p"));
+    }
+
+    #[test]
+    fn old_json_still_reads() {
+        let s: Sampling = serde_json::from_str(r#"{"temperature":0.5,"top_p":null,"max_tokens":null,"seed":null}"#).unwrap();
+        assert_eq!(s.temperature, Some(0.5));
+        assert_eq!(s.top_k, None);
     }
 }

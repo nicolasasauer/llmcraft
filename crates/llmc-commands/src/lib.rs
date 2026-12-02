@@ -135,6 +135,8 @@ impl Ctx {
 pub enum Progress {
     /// An event of the answer stream, unchanged.
     Chat { event: Event },
+    /// The stored chat an answer goes to; sent once the question is saved, before the model runs.
+    Stored { chat: String },
     /// Bytes transferred, e.g. while downloading.
     Bytes { done: u64, total: Fact<u64>, note: Option<String> },
 }

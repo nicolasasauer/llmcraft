@@ -1,2 +1,213 @@
-# LLM Craft: Deutsch. Spalten: Kontext<TAB>englischer Quelltext<TAB>Übersetzung.
+# LLM Craft: Deutsch. Spalten, durch Tabulator getrennt: Kontext, englischer Quelltext, Übersetzung.
+# Der englische Text im Code ist der Schlüssel; eine Zeile ohne Gegenstück im Code wird nie gezeigt.
 @id	language.name	Deutsch
+action	Chat	Chatten
+action	Search	Suchen
+	Library	Bibliothek
+	Chat	Chat
+	System	System
+	Area	Bereich
+	{used} of {total} VRAM	{used} von {total} VRAM
+	{size} in system RAM	{size} im System-RAM
+	When graphics memory runs out, the driver puts the rest into main memory. A model there is much slower.	Reicht der Grafikspeicher nicht, legt der Treiber den Rest im Arbeitsspeicher ab. Ein Modell dort ist deutlich langsamer.
+	Reading the GPU…	GPU wird gelesen…
+	RAM: {free} free	RAM: {free} frei
+	My models	Meine Modelle
+	Refresh	Aktualisieren
+	Filter	Filter
+	Filter models	Modelle filtern
+	{backend} cannot be reached: {reason}	{backend} nicht erreichbar: {reason}
+	{size} · {quant} · {disk} · context {context}	{size} · {quant} · {disk} · Kontext {context}
+	loaded	geladen
+	No models yet. Search Hugging Face on the right and download one.	Noch keine Modelle. Rechts auf Hugging Face suchen und eines laden.
+	No model matches the filter.	Kein Modell passt zum Filter.
+	Search	Suche
+	e.g. qwen3, gemma, mistral	z. B. qwen3, gemma, mistral
+	← Back to the search results	← Zurück zu den Suchergebnissen
+	Search GGUF models, check their files and download them.	GGUF-Modelle suchen, Dateien prüfen und herunterladen.
+	No hits.	Keine Treffer.
+	{downloads} downloads · {likes} likes	{downloads} Downloads · {likes} Likes
+	gated	geschützt
+	Request access on huggingface.co and store a token under System.	Zugang auf huggingface.co freischalten und unter System ein Token hinterlegen.
+	Files	Dateien
+	{n} tokens	{n} Tokens
+	{name} · {architecture} · context up to {context}	{name} · {architecture} · Kontext bis {context}
+	The GGUF header cannot be read, so there is no hardware check: {reason}	GGUF-Kopf nicht lesbar, daher kein Hardware-Check: {reason}
+	Context	Kontext
+	{gpu}: {free} free	{gpu}: {free} frei
+	no GPU found	keine GPU erkannt
+	Total {size}	Gesamt {size}
+	Download	Laden
+	Downloads	Downloads
+	{file} – {have} of {total}	{file} – {have} von {total}
+	done	fertig
+	Your own GGUF files (built-in engine)	Eigene GGUF-Dateien (eigene Engine)
+	Through llama-server (optional)	Über llama-server (optional)
+	Others	Weitere
+	Backends	Backends
+	Check again	Neu prüfen
+	ready	bereit
+	optional	optional
+	missing	fehlt
+	Hardware	Hardware
+	no GPU found: {reason}	keine GPU erkannt: {reason}
+	inference GPU	Inferenz-GPU
+	{total} VRAM, {used} in use, {shared} in system RAM · source: {source}	{total} VRAM, {used} belegt, {shared} im System-RAM · Quelle: {source}
+	Main memory: {free} free of {total}	Arbeitsspeicher: {free} frei von {total}
+	Folders	Ordner
+	Model folder: {path}	Modellordner: {path}
+	also used: {path}	mitgenutzt: {path}
+	Chats: {path}	Chats: {path}
+	Settings: {path}	Einstellungen: {path}
+	settings are kept in memory only	Einstellungen liegen nur im Arbeitsspeicher
+	Download models to	Modelle laden nach
+	empty: the shared model folder of the Craft suite	leer: der gemeinsame Modellordner der Craft-Suite
+	Apply	Übernehmen
+	reachable	erreichbar
+	not reachable: {reason}	nicht erreichbar: {reason}
+	token from HF_TOKEN (for gated repos)	Token aus HF_TOKEN (für geschützte Repos)
+	token from the keychain (for gated repos)	Token aus dem Schlüsselbund (für geschützte Repos)
+	no Hugging Face token is set	kein Hugging-Face-Token gesetzt
+	Remove token	Token entfernen
+	the keychain cannot be read: {reason}	Schlüsselbund nicht lesbar: {reason}
+	Hugging Face token	Hugging-Face-Token
+	for gated repos such as Llama or Gemma	für geschützte Repos wie Llama oder Gemma
+	Store in keychain	Im Schlüsselbund ablegen
+	Language	Sprache
+	like the system	wie das System
+	Choose a model…	Modell wählen…
+	Model	Modell
+	Chats	Chats
+	New chat	Neuer Chat
+	Chats are stored here once you send a message.	Chats werden hier gespeichert, sobald du eine Nachricht sendest.
+	Untitled chat	Chat ohne Titel
+	Open	Öffnen
+	Delete	Löschen
+	Choose a model at the top, or click “Chat” in the library.	Oben ein Modell wählen oder in der Bibliothek auf „Chatten“ klicken.
+	Message	Nachricht
+	Message to the model	Nachricht an das Modell
+	Stop	Stopp
+	Send	Senden
+	Settings	Einstellungen
+	System prompt	System-Prompt
+	Temperature: {value}	Temperatur: {value}
+	default	Vorgabe
+	automatic	automatisch
+	everything on the GPU	alles auf die GPU
+	CPU only	nur CPU
+	GPU	GPU
+	up to the model	je nach Modell
+	on	an
+	off	aus
+	Reasoning	Denkschritte
+	LM Studio takes context and GPU only when it loads a model; the request will be refused.	LM Studio übernimmt Kontext und GPU nur beim Laden; die Anfrage wird abgelehnt.
+	The built-in engine computes on the CPU for now.	Die eigene Engine rechnet derzeit auf der CPU.
+	You	Du
+	reasoning… ({n} characters)	denkt… ({n} Zeichen)
+	waiting	wartet
+	({n} s)	({n} s)
+	This answer was interrupted and is incomplete. It is not sent to the model again.	Diese Antwort wurde unterbrochen und ist unvollständig. Sie geht nicht wieder an das Modell.
+	Ask again	Erneut fragen
+	{n} tokens/s	{n} Tokens/s
+	first token after {n} s	erstes Token nach {n} s
+	loading {n} s	Laden {n} s
+	total {n} s	gesamt {n} s
+	{backend} (optional) is not available	{backend} (optional) nicht verfügbar
+	{backend} is not available	{backend} nicht verfügbar
+	{gpu}: {total} VRAM, {used} in use, source: {source}	{gpu}: {total} VRAM, {used} belegt, Quelle: {source}
+	{gpu} uses {size} of shared memory in system RAM	{gpu} belegt {size} geteilten Speicher im System-RAM
+	a model that runs there is much slower – a shorter context or a smaller quantization helps	läuft dort ein Modell, ist es deutlich langsamer – kleinerer Kontext oder kleinere Quantisierung hilft
+	Memory	Speicher
+	Models	Modelle
+	{n} local GGUF models	{n} lokale GGUF-Modelle
+	for gated repos (e.g. Llama, Gemma) store a token: llmcraft-cli token set	für geschützte Repos (z. B. Llama, Gemma) ein Token hinterlegen: llmcraft-cli token set
+	no backend is available – set up at least one of the backends above	kein Backend verfügbar – mindestens eines der Backends oben einrichten
+	No GGUF repos found for {query}.	Keine GGUF-Repos zu {query} gefunden.
+	Repo	Repo
+	Likes	Likes
+	Changed	Geändert
+	Next: llmcraft-cli files <repo>	Weiter mit: llmcraft-cli files <repo>
+	· {architecture} · context up to {context}	· {architecture} · Kontext bis {context}
+	Hardware check for {n} tokens of context · {gpu}	Hardware-Check für {n} Tokens Kontext · {gpu}
+	{n} parts	{n} Teile
+	Quant	Quant
+	Size	Größe
+	Fits?	Passt?
+	File	Datei
+	Download: llmcraft-cli pull {repo} --quant <Quant>	Herunterladen: llmcraft-cli pull {repo} --quant <Quant>
+	Done:	Fertig:
+	Start with: llmcraft-cli run {model}	Starten mit: llmcraft-cli run {model}
+	the path of this program cannot be determined	eigener Pfad nicht ermittelbar
+	the folder of this program cannot be determined	eigenes Verzeichnis nicht ermittelbar
+	{app} was not found next to {folder} – build it first with `cargo build --release -p llmc-app`	{app} nicht gefunden neben {folder} – zuerst mit `cargo build --release -p llmc-app` bauen
+	{app} cannot be started	{app} lässt sich nicht starten
+	LLM Craft started:	LLM Craft gestartet:
+	Note: the shortcut points to a debug build; use `cargo build --release` for everyday use.	Hinweis: Die Verknüpfung zeigt auf einen Debug-Build; für den Alltag `cargo build --release` nehmen.
+	Nothing to do.	Nichts zu tun.
+	removed:	entfernt:
+	created:	angelegt:
+	Error:	Fehler:
+	No models found.	Keine Modelle gefunden.
+	Architecture	Architektur
+	Chat with {model} · /new clears the history · /quit or Ctrl+D ends	Chat mit {model} · /neu leert den Verlauf · /ende oder Strg+D beendet
+	History cleared.	Verlauf geleert.
+	· still computing ({n} s)	· rechnet noch ({n} s)
+	[reasoning]	[denkt]
+	cancelled	abgebrochen
+	prompt {n} at {rate}/s	Prompt {n} mit {rate}/s
+	prompt {n}	Prompt {n}
+	end: {reason}	Ende: {reason}
+	{host} can be reached from outside; set --token or LLMCRAFT_API_TOKEN for that	{host} ist von außen erreichbar; dafür --token oder LLMCRAFT_API_TOKEN setzen
+	{address} is in use or not allowed	{address} ist belegt oder nicht erlaubt
+	The LLM Craft API is running at	LLM Craft API läuft auf
+	OpenAI-compatible: GET /v1/models, POST /v1/chat/completions · Ctrl+C stops	OpenAI-kompatibel: GET /v1/models, POST /v1/chat/completions · Strg+C beendet
+	in memory only	nur im Arbeitsspeicher
+	Model folder	Modellordner
+	Temperature	Temperatur
+	No stored chats. `llmcraft-cli run <model> --chat new` starts one.	Keine gespeicherten Chats. `llmcraft-cli run <modell> --chat new` beginnt einen.
+	Messages	Nachrichten
+	Title	Titel
+	interrupted – the answer is incomplete	unterbrochen – die Antwort ist unvollständig
+	Chat {id} deleted.	Chat {id} gelöscht.
+	there is no chat {id}	es gibt keinen Chat {id}
+	Paste the Hugging Face token and press Enter (it is stored in the system keychain):	Hugging-Face-Token einfügen und Enter drücken (es kommt in den Schlüsselbund des Systems):
+	the token could not be stored: {reason}	das Token ließ sich nicht ablegen: {reason}
+	Command	Befehl
+	Effect	Wirkung
+	Run one: llmcraft-cli call <command> --args '{"key": "value"}'	Einen ausführen: llmcraft-cli call <befehl> --args '{"key": "value"}'
+	{gpu}: {free} free of {total}	{gpu}: {free} frei von {total}
+	no GPU found ({reason})	keine GPU erkannt ({reason})
+	{n} billion parameters	{n} Mrd. Parameter
+	Source	Quelle
+	Experts	Experten
+	{n} (active: {active})	{n} (aktiv: {active})
+	Quantization	Quantisierung
+	in {n} parts	in {n} Teilen
+	File size	Dateigröße
+	Layers	Schichten
+	Heads	Köpfe
+	KV cache	KV-Cache
+	{size} per token (f16)	{size} pro Token (f16)
+	Chat template	Chat-Vorlage
+	present	vorhanden
+	missing – chat only with your own template	fehlt – Chat nur mit eigener Vorlage
+	Licence	Lizenz
+	Weights	Gewichte
+	{size} ({n} tokens, {kv})	{size} ({n} Tokens, {kv})
+	Buffers	Puffer
+	Total	Gesamt
+	Result	Ergebnis
+	What helps:	Was hilft:
+	  · a shorter context, e.g. --ctx {n}	  · kürzerer Kontext, z. B. --ctx {n}
+	  · a quantized KV cache: --kv q8_0 (halves the cache)	  · quantisierter KV-Cache: --kv q8_0 (halbiert den Cache)
+	  · a smaller quantization (`llmcraft-cli files <repo>` shows all)	  · kleinere Quantisierung (`llmcraft-cli files <repo>` zeigt alle)
+	accepted	angenommen
+	loading the model	lädt Modell
+	reading the prompt	liest Prompt
+	writing	schreibt
+	fits	passt
+	tight	knapp
+	partly on the CPU	ein Teil läuft auf der CPU
+	too large	zu groß
+	not estimable	nicht abschätzbar
+	{model} (not installed)	{model} (nicht installiert)

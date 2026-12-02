@@ -198,6 +198,7 @@ pub async fn chat(ctx: &Ctx, args: ChatArgs) -> Result<ChatResult, CmdError> {
             });
             let mut r = Recording { store: &ctx.chats, chat, last_save: Instant::now(), finished: false };
             r.save()?;
+            ctx.report(Progress::Stored { chat: r.chat.id.clone() });
             Some(r)
         }
     };

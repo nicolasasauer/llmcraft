@@ -224,7 +224,11 @@ async fn turn(ctx: &Ctx, args: &RunArgs, history: &mut History, prompt: String, 
     let result = loop {
         tokio::select! {
             biased;
-            Some(Progress::Chat { event }) = rx.recv() => printer.event(&event, json, args.hide_reasoning)?,
+            Some(p) = rx.recv() => {
+                if let Progress::Chat { event } = p {
+                    printer.event(&event, json, args.hide_reasoning)?;
+                }
+            }
             r = &mut answer => break r,
             _ = tokio::signal::ctrl_c() => {
                 eprintln!("\n{}", ui::yellow(t("cancelled")));
@@ -233,8 +237,10 @@ async fn turn(ctx: &Ctx, args: &RunArgs, history: &mut History, prompt: String, 
         }
     };
     // Was der Befehl kurz vor seinem Ende noch gemeldet hat.
-    while let Ok(Progress::Chat { event }) = rx.try_recv() {
-        printer.event(&event, json, args.hide_reasoning)?;
+    while let Ok(p) = rx.try_recv() {
+        if let Progress::Chat { event } = p {
+            printer.event(&event, json, args.hide_reasoning)?;
+        }
     }
     match result {
         Ok(r) => {

@@ -5,21 +5,32 @@ use crate::library::Library;
 use crate::state::{Loadable, Shared};
 use crate::system::System;
 use crate::workbench::Workbench;
+use craft::theme::variant::{Emphasis, Tone, Variant};
 use craft::ui::buttons::Button;
 use craft::ui::choice::Segmented;
-use craft::ui::contract::{Bind, Entry, Props as _, Show as _};
+use craft::ui::contract::{Bind, Entry, Gap, LeastWidth, Props as _, Show as _};
 use craft::ui::display::{Badge, Progress, Text};
-use craft::ui::runtime::env::{RootEnv, WindowKey};
+use craft::ui::runtime::env::{Env, RootEnv, WindowKey};
 use craft::ui::runtime::frame::FrameInput;
+use craft::ui::shell::AppShell;
 use craft::ui::shell::app::ShellApp;
 use craft::ui::shell::embed::CloseDecision;
-use craft::ui::shell::AppShell;
 use egui::{Context, Ui};
+use llmc_commands::{CmdError, Ctx, DoctorArgs, DoctorReport, ModelsArgs};
 use llmc_core::human_bytes;
-use llmc_engine::{BackendHealth, Engine, ListResult};
+use llmc_engine::ListResult;
 use llmc_hw::{GpuReport, Memory};
+use llmc_l10n::{f, t};
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
+
+/// Wie oft GPU und Arbeitsspeicher neu gelesen werden.
+const HARDWARE_EVERY: Duration = Duration::from_secs(2);
+/// Ab so viel geteiltem Speicher im System-RAM warnt die Statusleiste (1 GiB).
+const SHARED_WARN_BYTES: u64 = 1 << 30;
+/// Unter so viel eigenem Grafikspeicher ist geteilter Speicher der Normalfall (2 GiB).
+const SHARED_WARN_MIN_VRAM: u64 = 2 << 30;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum View {
@@ -29,7 +40,7 @@ pub enum View {
     System,
 }
 
-/// Hardware-Stand, alle zwei Sekunden neu gelesen.
+/// Hardware-Stand, laufend neu gelesen.
 #[derive(Clone)]
 pub struct Hardware {
     pub gpus: GpuReport,
@@ -41,36 +52,45 @@ pub struct Hardware {
 pub struct Core {
     pub ctx: Context,
     pub rt: Arc<tokio::runtime::Runtime>,
-    pub engine: Arc<Engine>,
-    pub hub: llmc_hub::Hub,
+    /// Zugang zu den Befehlen: Engine, Hub, Einstellungen, Chats.
+    pub cmd: Ctx,
     pub models: Shared<Loadable<ListResult>>,
-    pub health: Shared<Loadable<Vec<BackendHealth>>>,
+    pub report: Shared<Loadable<DoctorReport>>,
     pub hw: Shared<Option<Hardware>>,
 }
 
 impl Core {
-    /// Liest die Modelle aller Backends neu.
-    pub fn refresh_models(&self) {
-        let (engine, models, ctx) = (self.engine.clone(), self.models.clone(), self.ctx.clone());
-        if self.models.lock().is_loading() {
-            return;
-        }
-        models.set(Loadable::Loading);
+    /// Führt einen Befehl im Hintergrund aus und legt sein Ergebnis in `slot`.
+    pub fn load<T, Fut>(&self, slot: &Shared<Loadable<T>>, run: impl FnOnce(Ctx) -> Fut + Send + 'static)
+    where
+        T: Send + 'static,
+        Fut: Future<Output = Result<T, CmdError>> + Send,
+    {
+        slot.set(Loadable::Loading);
+        let (slot, ctx, cmd) = (slot.clone(), self.ctx.clone(), self.cmd.clone());
         self.rt.spawn(async move {
-            let list = engine.list().await;
-            models.set(Loadable::Ready(list));
+            slot.set(match run(cmd).await {
+                Ok(v) => Loadable::Ready(v),
+                Err(e) => Loadable::Failed(e.message),
+            });
             ctx.request_repaint();
         });
     }
 
-    pub fn refresh_health(&self) {
-        let (engine, health, ctx) = (self.engine.clone(), self.health.clone(), self.ctx.clone());
-        health.set(Loadable::Loading);
-        self.rt.spawn(async move {
-            let h = engine.health().await;
-            health.set(Loadable::Ready(h));
-            ctx.request_repaint();
-        });
+    /// Liest die Modelle aller Backends neu (`models.list`).
+    pub fn refresh_models(&self) {
+        if self.models.lock().is_loading() {
+            return;
+        }
+        self.load(&self.models, |cmd| async move { llmc_commands::models(&cmd, ModelsArgs::default()).await });
+    }
+
+    /// Prüft Backends, Ordner und Hugging Face neu (`app.doctor`).
+    pub fn refresh_report(&self) {
+        if self.report.lock().is_loading() {
+            return;
+        }
+        self.load(&self.report, |cmd| async move { llmc_commands::doctor(&cmd, DoctorArgs::default()).await });
     }
 }
 
@@ -85,25 +105,24 @@ pub struct App {
 
 impl App {
     pub fn new(ctx: Context) -> Self {
-        let rt = Arc::new(
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(4)
-                .enable_all()
-                .thread_name("llmcraft-bg")
-                .build()
-                .expect("Tokio-Laufzeit"),
-        );
-        let core = Core {
-            ctx: ctx.clone(),
-            rt,
-            engine: Arc::new(Engine::with_defaults()),
-            hub: llmc_hub::Hub::new(),
-            models: Shared::default(),
-            health: Shared::default(),
-            hw: Shared::default(),
+        // Ohne Laufzeit läuft keine Hintergrundarbeit; die Einfaden-Laufzeit ist der Notbehelf,
+        // wenn das System keine weiteren Threads hergibt.
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().thread_name("llmcraft-bg").build();
+        let rt = match rt.or_else(|_| tokio::runtime::Builder::new_current_thread().enable_all().build()) {
+            Ok(rt) => Arc::new(rt),
+            Err(e) => {
+                eprintln!("LLM Craft could not start its background runtime: {e}");
+                std::process::exit(1);
+            }
         };
+        let cmd = {
+            let _inside = rt.enter();
+            Ctx::with_defaults()
+        };
+        llmc_l10n::set_language(&cmd.settings.get().general.language);
+        let core = Core { ctx: ctx.clone(), rt, cmd, models: Shared::default(), report: Shared::default(), hw: Shared::default() };
         core.refresh_models();
-        core.refresh_health();
+        core.refresh_report();
         spawn_hardware_watch(core.hw.clone(), ctx);
 
         let mut env = RootEnv::default();
@@ -119,11 +138,10 @@ impl App {
     }
 
     fn options_bar(&mut self, ui: &mut Ui) {
-        let entries =
-            [Entry::new(View::Library, "Bibliothek"), Entry::new(View::Workbench, "Chat"), Entry::new(View::System, "System")];
+        let entries = [Entry::new(View::Library, t("Library")), Entry::new(View::Workbench, t("Chat")), Entry::new(View::System, t("System"))];
         ui.horizontal(|ui| {
-            Segmented::new("Bereich", Bind::bound(&mut self.view), &entries).show(ui);
-            ui.add_space(12.0);
+            Segmented::new(t("Area"), Bind::bound(&mut self.view), &entries).show(ui);
+            gap(ui, Gap::Section);
             if self.view == View::Workbench {
                 self.workbench.model_picker(ui);
             }
@@ -143,62 +161,72 @@ impl App {
                     let total = g.vram_total_bytes.get().copied();
                     let used = g.vram_used_bytes.get().copied();
                     Text::new(format!("{}:", g.name)).show(ui);
-                    if let (Some(t), Some(u)) = (total, used) {
-                        ui.allocate_ui(egui::vec2(120.0, 14.0), |ui| {
-                            Progress::new((u as f32 / t.max(1) as f32).clamp(0.0, 1.0)).show(ui);
+                    if let (Some(total), Some(used)) = (total, used) {
+                        let size = egui::vec2(width(ui, LeastWidth::DialogButton), ui.spacing().interact_size.y);
+                        ui.allocate_ui(size, |ui| {
+                            Progress::new((used as f32 / total.max(1) as f32).clamp(0.0, 1.0)).show(ui);
                         });
-                        Text::new(format!("{} von {} VRAM", human_bytes(u), human_bytes(t))).show(ui);
+                        Text::new(f("{used} of {total} VRAM", &[("used", &human_bytes(used)), ("total", &human_bytes(total))])).show(ui);
                     } else {
                         Text::new(g.vram_used_bytes.explain(|b| human_bytes(*b))).show(ui);
                     }
                     // Stiller Überlauf in den System-RAM.
-                    if let (Some(&shared), Some(t)) = (g.shared_used_bytes.get(), total) {
-                        if shared >= 1 << 30 && t >= 2 << 30 {
-                            Badge::new(format!("{} im System-RAM", human_bytes(shared)))
-                                .variant(crate::app::soft(craft::theme::variant::Tone::Warn))
-                                .tooltip("Reicht der Grafikspeicher nicht, legt der Treiber den Rest im Arbeitsspeicher ab. Ein Modell dort ist deutlich langsamer.")
-                                .show(ui);
-                        }
+                    if let (Some(&shared), Some(total)) = (g.shared_used_bytes.get(), total)
+                        && shared >= SHARED_WARN_BYTES
+                        && total >= SHARED_WARN_MIN_VRAM
+                    {
+                        Badge::new(f("{size} in system RAM", &[("size", &human_bytes(shared))]))
+                            .variant(soft(Tone::Warn))
+                            .tooltip(t("When graphics memory runs out, the driver puts the rest into main memory. A model there is much slower."))
+                            .show(ui);
                     }
                 }
+                None if hw.is_some() => {
+                    Text::new(t("no GPU found")).show(ui);
+                }
                 None => {
-                    Text::new("GPU wird gelesen …").show(ui);
+                    Text::new(t("Reading the GPU…")).show(ui);
                 }
             }
             if let Some(h) = hw.as_ref() {
-                ui.add_space(12.0);
-                Text::new(format!("RAM: {} frei", h.memory.available_bytes.show(|b| human_bytes(*b)))).show(ui);
+                gap(ui, Gap::Section);
+                Text::new(f("RAM: {free} free", &[("free", &h.memory.available_bytes.show(|b| human_bytes(*b)))])).show(ui);
             }
-            ui.add_space(12.0);
-            if let Some(list) = self.core.health.lock().ready() {
+            gap(ui, Gap::Section);
+            if let Some(report) = self.core.report.lock().ready() {
                 // Nur was läuft; die fremden Backends sind optional.
-                for b in list.iter().filter(|b| b.reachable) {
+                for b in report.backends.iter().filter(|b| b.reachable) {
                     let tip = b.message.clone().unwrap_or_default();
-                    Badge::new(b.backend).variant(crate::app::soft(craft::theme::variant::Tone::Good)).tooltip(tip).show(ui);
+                    Badge::new(b.backend).variant(soft(Tone::Good)).tooltip(tip).show(ui);
                 }
             }
         });
     }
 
     fn body(&mut self, ui: &mut Ui) {
-        match self.view {
+        // Der Inhalt hält den Abstand zum Fensterrand, den das Theme für Flächen vorgibt.
+        let pad = Env::of(ui).tokens.tokens().space.pad.regular;
+        egui::Frame::new().inner_margin(pad).show(ui, |ui| match self.view {
             View::Library => self.library.ui(ui),
             View::Workbench => self.workbench.ui(ui),
             View::System => self.system.ui(ui),
-        }
+        });
     }
 }
 
-/// Liest GPU und RAM alle zwei Sekunden in einem eigenen Thread.
+/// Liest GPU und RAM laufend in einem eigenen Thread. Gelingt der Thread nicht,
+/// bleibt die Anzeige bei „wird gelesen“; der Rest der App läuft weiter.
 fn spawn_hardware_watch(hw: Shared<Option<Hardware>>, ctx: Context) {
-    std::thread::Builder::new()
-        .name("llmcraft-hw".into())
-        .spawn(move || loop {
+    let spawned = std::thread::Builder::new().name("llmcraft-hw".into()).spawn(move || {
+        loop {
             hw.set(Some(Hardware { gpus: llmc_hw::gpus(), memory: llmc_hw::memory() }));
             ctx.request_repaint();
-            std::thread::sleep(Duration::from_secs(2));
-        })
-        .expect("Hardware-Thread");
+            std::thread::sleep(HARDWARE_EVERY);
+        }
+    });
+    if let Err(e) = spawned {
+        eprintln!("LLM Craft cannot watch the hardware: {e}");
+    }
 }
 
 impl ShellApp for App {
@@ -207,6 +235,10 @@ impl ShellApp for App {
     }
 
     fn ui(&mut self, ui: &mut Ui) {
+        // Geänderte Einstellungen speichern, sobald sie zur Ruhe gekommen sind.
+        if let Some(deadline) = self.core.cmd.settings.tick() {
+            ui.ctx().request_repaint_after(deadline.saturating_duration_since(web_time::Instant::now()));
+        }
         AppShell::new(WindowKey::main())
             .options_bar(true, |_| None, |ui, _, app: &mut App| app.options_bar(ui))
             .status(true, |_| None, |ui, _, app: &mut App| app.status_bar(ui))
@@ -215,29 +247,49 @@ impl ShellApp for App {
     }
 
     fn close_requested(&mut self) -> CloseDecision {
+        self.workbench.stop();
+        if let Err(e) = self.core.cmd.settings.flush() {
+            eprintln!("LLM Craft could not save its settings: {e}");
+        }
         // Geladene Modelle freigeben, gestartete llama-server-Prozesse beenden.
-        let engine = self.core.engine.clone();
+        let engine = self.core.cmd.engine.clone();
         self.core.rt.block_on(async move { engine.shutdown().await });
         CloseDecision::Close
     }
 }
 
-/// Eine Listenzeile: links der Inhalt, rechts die Aktionen. Ohne
-/// Rechts-nach-links-Layout, das die Craft-Knöpfe nicht treffen lässt.
-pub fn row(ui: &mut Ui, actions_w: f32, left: impl FnOnce(&mut Ui), right: impl FnOnce(&mut Ui)) {
+/// Ein Abstand aus dem Theme.
+pub fn gap(ui: &mut Ui, gap: Gap) {
+    ui.add_space(gap.points(ui));
+}
+
+/// Eine Breite aus dem Theme.
+pub fn width(ui: &Ui, role: LeastWidth) -> f32 {
+    role.points(Env::of(ui).tokens.tokens())
+}
+
+/// Eine Listenzeile: links der Inhalt, rechts so viele Knöpfe und Marken, wie
+/// `actions` nennt. Ohne Rechts-nach-links-Layout, das die Craft-Knöpfe nicht
+/// treffen lässt.
+pub fn row<L, R>(ui: &mut Ui, actions: f32, left: impl FnOnce(&mut Ui) -> L, right: impl FnOnce(&mut Ui) -> R) -> (L, R) {
+    let actions_w = width(ui, LeastWidth::DialogButton) * actions;
+    let least = width(ui, LeastWidth::DialogButton);
     ui.horizontal(|ui| {
-        let w = (ui.available_width() - actions_w).max(80.0);
-        ui.allocate_ui_with_layout(egui::vec2(w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-            ui.set_min_width(w);
-            left(ui);
-        });
-        right(ui);
-    });
+        let w = (ui.available_width() - actions_w).max(least);
+        let l = ui
+            .allocate_ui_with_layout(egui::vec2(w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.set_min_width(w);
+                left(ui)
+            })
+            .inner;
+        (l, right(ui))
+    })
+    .inner
 }
 
 /// Ein Badge-Ton: weiche Fläche in der Farbe des Tons.
-pub fn soft(tone: craft::theme::variant::Tone) -> craft::theme::variant::Variant {
-    craft::theme::variant::Variant::look(craft::theme::variant::Emphasis::Soft, tone)
+pub fn soft(tone: Tone) -> Variant {
+    Variant::look(Emphasis::Soft, tone)
 }
 
 /// Ein Knopf, der `true` liefert, wenn er geklickt wurde.
@@ -247,5 +299,5 @@ pub fn button(ui: &mut Ui, label: &str) -> bool {
 
 /// Wie [`button`], hervorgehoben.
 pub fn primary(ui: &mut Ui, label: &str, enabled: bool) -> bool {
-    Button::new(label.to_string()).variant(craft::theme::variant::Variant::PRIMARY).enabled(enabled).show(ui).clicks > 0
+    Button::new(label.to_string()).variant(Variant::PRIMARY).enabled(enabled).show(ui).clicks > 0
 }

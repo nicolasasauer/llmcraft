@@ -23,6 +23,10 @@ impl<T> Loadable<T> {
     pub fn is_loading(&self) -> bool {
         matches!(self, Loadable::Loading)
     }
+
+    pub fn is_idle(&self) -> bool {
+        matches!(self, Loadable::Idle)
+    }
 }
 
 /// Geteilter Zustand zwischen Oberfläche und Hintergrund.

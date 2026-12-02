@@ -6,7 +6,7 @@ members = ["crates/*"]
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
-repository = "https://github.com/nicolasasauer/llm-craft"
+repository = "https://github.com/nicolasasauer/llmcraft"
 
 [workspace.dependencies]
 llmc-core = { path = "crates/llmc-core" }

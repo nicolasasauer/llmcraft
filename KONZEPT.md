@@ -123,7 +123,7 @@ Optional teilt der **ArtCraft Launcher** jedem Craft mit, ob und wo LLM Craft l�
 ### 7.1 Architektur (Rust-Workspace)
 
 ```
-llm-craft/
+llmcraft/
 ├─ crates/
 │  ├─ llmc-core        Datenmodell: Projekt, Session, Verlauf (Baum), Presets
 │  ├─ llmc-engine      Trait `InferenceBackend` + Scheduler, Warteschlange, KV-Cache-Verwaltung

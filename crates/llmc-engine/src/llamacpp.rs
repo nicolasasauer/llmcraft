@@ -6,12 +6,12 @@
 //! Der Server bleibt für Folgefragen mit denselben Ladeoptionen am Leben und
 //! wird beim Beenden gestoppt.
 
-use crate::sse::{base_metrics, pump_openai};
+use crate::sse::{base_metrics, openai_messages, openai_tools, pump_openai};
 use crate::local::local_models;
 use crate::{http, Backend, BackendHealth, ModelEntry, ModelState, DEFAULT_CONTEXT};
 use async_trait::async_trait;
-use llmc_core::{paths, ChatRequest, Event, Fact, GpuMode, Phase, Role};
-use serde_json::{json, Value};
+use llmc_core::{paths, ChatRequest, Event, Fact, GpuMode, Phase};
+use serde_json::json;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -243,19 +243,11 @@ impl Backend for LlamaCpp {
         };
         let load_ms = crate::ms_since(start);
 
-        let messages: Vec<Value> = req
-            .messages
-            .iter()
-            .map(|m| {
-                let role = match m.role {
-                    Role::System => "system",
-                    Role::User => "user",
-                    Role::Assistant => "assistant",
-                };
-                json!({"role": role, "content": m.content})
-            })
-            .collect();
-        let mut body = json!({"messages": messages, "stream": true});
+        let mut body = json!({"messages": openai_messages(&req.messages), "stream": true});
+        // llama-server läuft mit `--jinja` und setzt Tools über die Vorlage der Datei ein.
+        if !req.tools.is_empty() {
+            body["tools"] = openai_tools(&req.tools);
+        }
         let s = &req.sampling;
         if let Some(t) = s.temperature {
             body["temperature"] = json!(t);

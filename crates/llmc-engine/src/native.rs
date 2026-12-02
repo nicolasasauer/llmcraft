@@ -8,8 +8,8 @@
 use crate::local::local_models;
 use crate::{Backend, BackendHealth, ModelEntry, ModelState, DEFAULT_CONTEXT};
 use async_trait::async_trait;
-use llmc_core::{ChatRequest, Event, Fact, GpuMode, Metrics, Phase, Role};
-use llmc_infer::{GenEvent, GenerateParams, Msg, SamplerConfig, Session};
+use llmc_core::{ChatRequest, Event, Fact, GpuMode, Metrics, Phase, Role, ToolCall};
+use llmc_infer::{CallMsg, GenEvent, GenerateParams, Msg, SamplerConfig, Session, StopReason, Tool};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -192,17 +192,30 @@ fn run(
     send(Event::status(Phase::Accepted));
     send(Event::status_note(Phase::ProcessingPrompt, format!("Vorlage: {}", session.template.name())));
 
+    let calls: Vec<Vec<CallMsg>> = req
+        .messages
+        .iter()
+        .map(|m| m.tool_calls.iter().map(|c| CallMsg { name: c.name.clone(), arguments: c.arguments.clone() }).collect())
+        .collect();
     let msgs: Vec<Msg> = req
         .messages
         .iter()
-        .map(|m| Msg {
+        .zip(&calls)
+        .map(|(m, calls)| Msg {
             role: match m.role {
                 Role::System => llmc_infer::Role::System,
                 Role::User => llmc_infer::Role::User,
                 Role::Assistant => llmc_infer::Role::Assistant,
+                Role::Tool => llmc_infer::Role::Tool,
             },
             content: &m.content,
+            tool_calls: calls,
         })
+        .collect();
+    let tools: Vec<Tool> = req
+        .tools
+        .iter()
+        .map(|t| Tool { name: t.name.clone(), description: t.description.clone(), parameters: t.parameters.clone() })
         .collect();
     let s = &req.sampling;
     let defaults = SamplerConfig::default();
@@ -216,10 +229,14 @@ fn run(
         max_tokens: s.max_tokens.map(|n| n as usize),
         think: req.think,
         stop: s.stop.clone(),
+        tools,
     };
 
     let gen_start = Instant::now();
     let mut first: Option<Instant> = None;
+    let mut n_calls = 0usize;
+    // Eindeutig über Anfragen hinweg, damit sich Kennungen im Verlauf nicht doppeln.
+    let call_base = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
     let alive = || !cancel.load(Ordering::SeqCst) && !tx.is_closed();
     let stats = session.chat(&msgs, &params, |ev| match ev {
         // Auch während des Prompts merken, wenn niemand mehr zuhört.
@@ -232,6 +249,12 @@ fn run(
         GenEvent::Content(text) => {
             first.get_or_insert_with(Instant::now);
             alive() && send(Event::Delta { text })
+        }
+        GenEvent::ToolCall { name, arguments } => {
+            first.get_or_insert_with(Instant::now);
+            n_calls += 1;
+            let call = ToolCall { id: format!("call_{call_base:x}_{n_calls}"), name, arguments };
+            alive() && send(Event::ToolCall { call })
         }
     })?;
 
@@ -260,7 +283,12 @@ fn run(
     } else {
         Fact::unknown("keine Tokens erzeugt")
     };
-    m.stop_reason = Fact::known(stats.stop.as_str().to_string());
+    // Wie in der OpenAI-API: eine Antwort, die mit Tool-Aufrufen endet, hat den Grund `tool_calls`.
+    m.stop_reason = Fact::known(if n_calls > 0 && stats.stop == StopReason::Stop {
+        "tool_calls".to_string()
+    } else {
+        stats.stop.as_str().to_string()
+    });
     send(Event::Done { metrics: m });
     Ok(())
 }

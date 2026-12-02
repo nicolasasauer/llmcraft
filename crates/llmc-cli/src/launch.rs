@@ -133,12 +133,34 @@ mod platform {
     use anyhow::{Context, Result};
     use std::path::{Path, PathBuf};
 
-    /// Ein Eintrag nach freedesktop.org: erscheint im Anwendungsmenü.
+    /// Das App-Icon (der Rabe) in den Größen des hicolor-Themas.
+    const ICONS: [(&str, &[u8]); 4] = [
+        ("32x32", include_bytes!("../../../assets/app-icon/hicolor/32x32/apps/llmcraft.png")),
+        ("64x64", include_bytes!("../../../assets/app-icon/hicolor/64x64/apps/llmcraft.png")),
+        ("128x128", include_bytes!("../../../assets/app-icon/hicolor/128x128/apps/llmcraft.png")),
+        ("256x256", include_bytes!("../../../assets/app-icon/hicolor/256x256/apps/llmcraft.png")),
+    ];
+
+    /// Ein Eintrag nach freedesktop.org: erscheint im Anwendungsmenü. Die App
+    /// meldet sich unter Wayland und X11 als `llmcraft`, so ordnet das Dock das
+    /// Fenster dem Eintrag zu.
     pub fn shortcuts(app: &Path, remove: bool, desktop: bool, start_menu: bool) -> Result<Vec<PathBuf>> {
         let entry = format!(
-            "[Desktop Entry]\nType=Application\nName=LLM Craft\nComment=Lokale Sprachmodelle\nExec=\"{}\"\nTerminal=false\nCategories=Development;Utility;\n",
+            "[Desktop Entry]\nType=Application\nName=LLM Craft\nComment=Lokale Sprachmodelle\nExec=\"{}\"\nIcon=llmcraft\nStartupWMClass=llmcraft\nTerminal=false\nCategories=Development;Utility;\n",
             app.display()
         );
+        let data = dirs::data_dir().context("Datenverzeichnis fehlt")?;
+        for (size, png) in ICONS {
+            let p = data.join("icons/hicolor").join(size).join("apps/llmcraft.png");
+            if remove {
+                let _ = std::fs::remove_file(&p);
+            } else {
+                if let Some(parent) = p.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&p, png)?;
+            }
+        }
         let mut places = Vec::new();
         if start_menu {
             places.push(dirs::data_dir().context("Datenverzeichnis fehlt")?.join("applications").join("llmcraft.desktop"));

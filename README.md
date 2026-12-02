@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/app-icon/hicolor/256x256/apps/llmcraft.png" width="128" height="128" alt="LLM-Craft-Icon: ein gestochener Rabe auf einer petrolfarbenen Kachel">
+</p>
+
 # LLM Craft
 
 Werkstatt für lokale Sprachmodelle: Modelle finden, prüfen, laden und ausführen, ohne dass etwas den Rechner verlässt. Das Konzept steht in [KONZEPT.md](KONZEPT.md).
@@ -19,12 +23,22 @@ Der erste Build dauert länger, weil die Desktop-App das Craft-Framework aus
 
 ## Desktop-App
 
-`llmcraft` ist auf dem Craft-Framework gebaut wie DeckCraft und die übrigen Crafts (egui, `ShellApp`, `AppShell`):
+`llmcraft` ist auf dem Craft-Framework gebaut wie DeckCraft und die übrigen Crafts (egui, `ShellApp`, `AppShell`). Links eine Seitenleiste mit den vier Bereichen und der Auslastung von Grafik- und Arbeitsspeicher, unten eine Statusleiste mit den Backends und dem laufenden Download. Hell- und Dunkelmodus folgen dem System; der Akzent ist das Petrol des Icons.
 
-- **Bibliothek:** Modelle aller Backends, Suche auf Hugging Face, Dateien eines Repos mit Hardware-Ampel je Quantisierung und Kontextlänge, Download mit Fortschritt.
-- **Chat:** Verlauf, Phasen des Sendevorgangs, Denkschritte (live, danach eingeklappt), Messwerte; rechts Einstellungen für System-Prompt, Temperatur, Kontext, GPU und Denkschritte.
-- **System:** Backends, GPUs, Arbeitsspeicher und Ordner, wie `doctor`.
-- **Statusleiste:** VRAM der Inferenz-GPU, Warnung, wenn der Treiber Grafikspeicher in den System-RAM auslagert, und der Zustand der Backends.
+![Chat](docs/images/chat.png)
+
+- **Chat:** Modellwahl oben, Verlauf als Unterhaltung mit einfachem Markdown (Listen, Fettdruck, Codeblöcke mit Kopierknopf), Denkschritte live und danach eingeklappt, Messwerte unter jeder Antwort. Ohne Modell zeigt der Chat die vorhandenen Modelle zum Anklicken, ein neuer Chat Vorschläge zum Einstieg. Enter sendet, Shift+Enter bricht die Zeile um. Rechts lassen sich die Einstellungen einblenden: System-Prompt, Antwortstil (Präzise, Ausgewogen, Kreativ oder eigene Temperatur), Denkschritte, Kontext und GPU.
+- **Bibliothek:** alle Modelle aller Backends als Karten mit Größe, Quantisierung, Kontext und Fähigkeiten; Filter nach Name und Backend.
+- **Entdecken:** Suche auf Hugging Face mit beliebten Vorschlägen, Dateien eines Repos mit Hardware-Ampel je Quantisierung und Kontextlänge. Die größte Variante, die in den Grafikspeicher passt, ist als „Empfohlen“ markiert. Downloads mit Fortschritt; ein fertiges Modell öffnet sich mit einem Klick im Chat.
+- **System:** Backends mit Hinweisen, was fehlt, GPUs, Arbeitsspeicher und Ordner, wie `doctor`.
+
+| Bibliothek | Entdecken | Dunkelmodus |
+|---|---|---|
+| ![Bibliothek](docs/images/bibliothek.png) | ![Dateien eines Repos](docs/images/entdecken-dateien.png) | ![Chat im Dunkelmodus](docs/images/chat-dunkel.png) |
+
+Das Icon, ein gestochener Rabe im Stil der Crafting Apps, und seine Dateien sind in [assets/app-icon](assets/app-icon/README.md) beschrieben.
+
+Für Screenshots und Arbeit an der Oberfläche ohne laufende Backends füllt `LLMCRAFT_DEMO=1` die App mit Beispieldaten; `LLMCRAFT_DEMO_VIEW` (`chat`, `settings`, `start`, `welcome`, `library`, `discover`, `repo`, `system`) wählt die Ansicht, `LLMCRAFT_DEMO_MODE=dark` den Dunkelmodus.
 
 Starten:
 
@@ -38,7 +52,7 @@ Verknüpfung auf dem Desktop und im Startmenü (unter Linux ein `.desktop`-Eintr
 llmcraft-cli install-shortcut
 ```
 
-`--no-desktop`, `--no-start-menu` und `--remove` steuern, was angelegt oder entfernt wird. Die Verknüpfung zeigt auf die `llmcraft.exe` neben der CLI, also am besten einen Release-Build nehmen.
+`--no-desktop`, `--no-start-menu` und `--remove` steuern, was angelegt oder entfernt wird. Die Verknüpfung zeigt auf die `llmcraft.exe` neben der CLI, also am besten einen Release-Build nehmen. Unter Linux legt der Befehl auch das Icon im hicolor-Thema ab.
 
 ## Befehle
 

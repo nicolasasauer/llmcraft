@@ -81,6 +81,7 @@ pub fn memory() -> Memory {
     }
 }
 
+#[cfg(windows)]
 pub(crate) fn vendor_name(id: u32) -> &'static str {
     match id {
         0x1002 | 0x1022 => "amd",

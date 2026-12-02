@@ -1,7 +1,8 @@
-//! `app.doctor`: prüft Backends, GPU, Speicher, Modellordner und Hugging Face.
-//! Ein fehlendes Backend ist kein Abbruchgrund; der Bericht nennt, was fehlt.
+//! `app.doctor`: checks backends, GPU, memory, the model folders and Hugging Face.
+//! A missing backend is no reason to stop; the report names what is missing.
 
-use crate::{command, schema, CmdError, Ctx, Effect};
+use crate::secrets::{TokenStatus, hf_token_status};
+use crate::{CmdError, Ctx, Effect, command, schema};
 use llmc_core::paths;
 use llmc_engine::BackendHealth;
 use llmc_hw::{GpuReport, Memory};
@@ -17,30 +18,37 @@ pub struct DoctorReport {
     pub backends: Vec<BackendHealth>,
     pub gpus: GpuReport,
     pub memory: Memory,
+    /// Where models are downloaded to.
     pub models_dir: String,
     pub local_models: usize,
+    /// Other model folders that are used without copying.
     pub shared_dirs: Vec<String>,
+    /// The settings file; `null` when settings are kept in memory.
+    pub settings_file: Option<String>,
+    pub chats_dir: String,
     pub huggingface_reachable: bool,
-    /// Grund, wenn Hugging Face nicht erreichbar ist.
+    /// Why Hugging Face cannot be reached, if it cannot.
     pub huggingface_error: Option<String>,
-    pub hf_token_set: bool,
+    pub hf_token: TokenStatus,
 }
 
 impl DoctorReport {
-    /// Mindestens ein Backend ist erreichbar.
+    /// At least one backend can be reached.
     pub fn any_backend(&self) -> bool {
         self.backends.iter().any(|b| b.reachable)
     }
 }
 
 pub async fn doctor(ctx: &Ctx, _args: DoctorArgs) -> Result<DoctorReport, CmdError> {
-    let (backends, hf, local, gpus) = tokio::join!(
+    let (backends, hf, local, gpus, token) = tokio::join!(
         ctx.engine.health(),
         hf_reachable(),
         tokio::task::spawn_blocking(llmc_engine::local_models),
         tokio::task::spawn_blocking(llmc_hw::gpus),
+        tokio::task::spawn_blocking(hf_token_status),
     );
-    let gpus = gpus.map_err(|e| CmdError::failed(format!("GPU-Erkennung: {e}")))?;
+    let gpus = gpus.map_err(|e| CmdError::failed(format!("GPU detection: {e}")))?;
+    let hf_token = token.map_err(|e| CmdError::failed(format!("keychain: {e}")))?;
     Ok(DoctorReport {
         backends,
         gpus,
@@ -48,9 +56,11 @@ pub async fn doctor(ctx: &Ctx, _args: DoctorArgs) -> Result<DoctorReport, CmdErr
         models_dir: paths::models_dir().display().to_string(),
         local_models: local.map(|l| l.len()).unwrap_or(0),
         shared_dirs: paths::foreign_model_dirs().iter().map(|(_, p)| p.display().to_string()).collect(),
+        settings_file: ctx.settings.path().map(|p| p.display().to_string()),
+        chats_dir: ctx.chats.dir().display().to_string(),
         huggingface_reachable: hf.is_ok(),
         huggingface_error: hf.err(),
-        hf_token_set: std::env::var("HF_TOKEN").is_ok_and(|t| !t.trim().is_empty()),
+        hf_token,
     })
 }
 
@@ -70,8 +80,8 @@ async fn hf_reachable() -> Result<(), String> {
 command!(
     Cmd,
     "app.doctor",
-    "Diagnose",
-    "Prüft Backends (eigene Engine; optional llama.cpp, Ollama, LM Studio), GPU, Arbeitsspeicher, Modellordner und Hugging Face und nennt, was fehlt.",
+    "Diagnosis",
+    "Checks the backends (the built-in engine; optionally llama.cpp, Ollama, LM Studio), GPU, memory, the model folders, the settings file and Hugging Face, and names what is missing.",
     Effect::Network,
     schema::object(json!({}), &[]),
     doctor

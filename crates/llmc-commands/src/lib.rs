@@ -1,63 +1,93 @@
-//! Befehlsregister von LLM Craft.
+//! LLM Craft's command registry.
 //!
-//! Leitprinzip wie in DeckCraft: *Jede Aktion ist ein Befehl.* CLI, Desktop-App
-//! und MCP-Server greifen auf dasselbe Register zu. Was ein Mensch kann, kann
-//! damit auch ein Agent, und umgekehrt.
+//! The guiding rule, as in DeckCraft: *every action is a command.* The command
+//! line, the desktop app and the MCP server use the same registry, so whatever
+//! a person can do, an agent can do too, and the other way round.
 //!
-//! Jeder Befehl gibt es zweimal:
-//! * als typisierte Funktion (`doctor(&ctx, DoctorArgs)` → [`DoctorReport`]) für
-//!   Rust-Aufrufer ohne Umweg über JSON,
-//! * als Eintrag im [`Registry`] (`run("app.doctor", json, &ctx)`) für CLI-JSON,
-//!   MCP und Skripte. Der Eintrag ruft die typisierte Funktion auf.
+//! Each command exists twice:
+//! * as a typed function (`doctor(&ctx, DoctorArgs)` → [`DoctorReport`]) for Rust
+//!   callers, without a detour through JSON,
+//! * as an entry in the [`Registry`] (`run("app.doctor", json, &ctx)`) for the
+//!   command line's JSON, MCP and scripts. The entry calls the typed function.
 //!
-//! Befehle schreiben nie nach stdout. Lange Befehle melden Fortschritt über
-//! [`Ctx::progress`] und lassen sich über [`Ctx::cancel`] oder durch Fallenlassen
-//! der Future abbrechen. Unsichere Werte reisen als [`llmc_core::Fact`].
+//! Commands never write to stdout. Long commands report progress through
+//! [`Ctx::progress`] and can be cancelled through [`Ctx::cancel`] or by dropping
+//! the future. Uncertain values travel as [`llmc_core::Fact`].
+//!
+//! Command titles, descriptions and errors are English: they are read by agents
+//! and are the source text for translation.
 
 mod chat;
+pub mod chats;
 mod doctor;
+pub mod fit;
 mod hub;
 mod links;
 mod models;
 pub mod schema;
+pub mod secrets;
+pub mod settings;
 
-pub use chat::{chat, ChatArgs, ChatResult};
-pub use doctor::{doctor, DoctorArgs, DoctorReport};
-pub use hub::{search, SearchArgs};
-pub use links::{links, Links, LinksArgs};
-pub use models::{models, ModelsArgs};
+pub use chat::{ChatArgs, ChatResult, NEW_CHAT, chat};
+pub use chats::{Chat, ChatIdArgs, ChatStore, ChatSummary, ChatsListArgs, MessageState, StoredMessage, chats_delete, chats_get, chats_list};
+pub use doctor::{DoctorArgs, DoctorReport, doctor};
+pub use fit::{FitArgs, FitResult, HwSnapshot, InfoReport, TargetArgs, fit, info};
+pub use hub::{FileRow, FilesArgs, PullArgs, PullPlan, PullResult, RepoFiles, SearchArgs, files, pull, pull_plan, pull_planned, search};
+pub use links::{Links, LinksArgs, links};
+pub use models::{ModelsArgs, models};
+pub use settings::{Prefs, SettingsHandle, SettingsReport, SettingsSetArgs, Think, settings_get, settings_set};
 pub use tokio_util::sync::CancellationToken;
 
 use async_trait::async_trait;
 use llmc_core::{Event, Fact};
 use llmc_engine::Engine;
 use llmc_hub::Hub;
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
-/// Was ein Befehl zum Laufen braucht. Billig zu klonen; Engine und Hub sind
-/// geteilt, damit z. B. ein gestarteter `llama-server` zwischen Aufrufen erhalten
-/// bleibt.
+/// Which files a caller may touch. The MCP server installs one built from its
+/// `--automation-read-root` and `--automation-write-root`; without a policy
+/// (the command line, the desktop app) every path is allowed.
+pub trait PathPolicy: Send + Sync {
+    /// `path` resolved, when it may be read; otherwise why not.
+    fn read(&self, path: &Path) -> Result<PathBuf, String>;
+    /// `path` resolved, when it may be written; otherwise why not.
+    fn write(&self, path: &Path) -> Result<PathBuf, String>;
+}
+
+/// What a command needs to run. Cheap to clone; engine, hub, settings and chat
+/// store are shared, so a loaded model survives between calls.
 #[derive(Clone)]
 pub struct Ctx {
     pub engine: Arc<Engine>,
     pub hub: Arc<Hub>,
-    /// Bricht den laufenden Befehl ab. Fallenlassen der Future bricht ebenfalls ab.
+    pub settings: SettingsHandle,
+    pub chats: Arc<ChatStore>,
+    /// Confines file access; `None` allows every path.
+    pub policy: Option<Arc<dyn PathPolicy>>,
+    /// Cancels the running command. Dropping the future cancels too.
     pub cancel: CancellationToken,
-    /// Empfänger für Fortschritt und Ereignisse langer Befehle (optional).
+    /// Receives progress and events of long commands (optional).
     pub progress: Option<mpsc::UnboundedSender<Progress>>,
 }
 
 impl Ctx {
-    pub fn new(engine: Arc<Engine>, hub: Arc<Hub>) -> Self {
-        Self { engine, hub, cancel: CancellationToken::new(), progress: None }
+    pub fn new(engine: Arc<Engine>, hub: Arc<Hub>, settings: SettingsHandle, chats: Arc<ChatStore>) -> Self {
+        Self { engine, hub, settings, chats, policy: None, cancel: CancellationToken::new(), progress: None }
     }
 
+    /// The context every front end starts from: the user's settings (which set
+    /// the model folder), the Hugging Face token from the environment or the
+    /// keychain, the default backends and the chat store.
     pub fn with_defaults() -> Self {
-        Self::new(Arc::new(Engine::with_defaults()), Arc::new(Hub::new()))
+        let settings = SettingsHandle::open();
+        let hub = Hub::with_token(secrets::hf_token());
+        let chats = ChatStore::open(llmc_core::paths::chats_dir());
+        Self::new(Arc::new(Engine::with_defaults()), Arc::new(hub), settings, Arc::new(chats))
     }
 
     pub fn with_progress(mut self, tx: mpsc::UnboundedSender<Progress>) -> Self {
@@ -70,45 +100,66 @@ impl Ctx {
         self
     }
 
-    /// Meldet Fortschritt, falls jemand zuhört.
+    pub fn with_policy(mut self, policy: Arc<dyn PathPolicy>) -> Self {
+        self.policy = Some(policy);
+        self
+    }
+
+    /// Reports progress, if anyone listens.
     pub fn report(&self, p: Progress) {
         if let Some(tx) = &self.progress {
             let _ = tx.send(p);
         }
     }
+
+    /// `path` as it may be read under the policy.
+    pub fn readable(&self, path: &Path) -> Result<PathBuf, CmdError> {
+        match &self.policy {
+            Some(p) => p.read(path).map_err(|e| CmdError::new(ErrorKind::Denied, e)),
+            None => Ok(path.to_path_buf()),
+        }
+    }
+
+    /// `path` as it may be written under the policy.
+    pub fn writable(&self, path: &Path) -> Result<PathBuf, CmdError> {
+        match &self.policy {
+            Some(p) => p.write(path).map_err(|e| CmdError::new(ErrorKind::Denied, e)),
+            None => Ok(path.to_path_buf()),
+        }
+    }
 }
 
-/// Fortschritt eines laufenden Befehls.
+/// Progress of a running command.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Progress {
-    /// Ein Ereignis des Antwortstroms, unverändert.
+    /// An event of the answer stream, unchanged.
     Chat { event: Event },
-    /// Übertragene Bytes, z. B. beim Herunterladen.
+    /// Bytes transferred, e.g. while downloading.
     Bytes { done: u64, total: Fact<u64>, note: Option<String> },
 }
 
-/// Was ein Befehl bewirken kann. Grundlage für Freigaberegeln.
+/// What a command can do. The basis for approval rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Effect {
-    /// Liest nur lokal.
+    /// Reads local state only.
     Read,
-    /// Liest aus dem Netz (z. B. Hugging Face), ändert nichts.
+    /// Reads from the network (e.g. Hugging Face), changes nothing.
     Network,
-    /// Ändert den Zustand der Backends (lädt z. B. ein Modell in den Speicher).
+    /// Changes the state of the backends (e.g. loads a model into memory).
     Load,
-    /// Schreibt oder löscht Dateien.
+    /// Writes or deletes files.
     Files,
 }
 
-/// Beschreibung eines Befehls.
+/// A command's description.
 #[derive(Debug, Clone, Serialize)]
 pub struct Spec {
     pub id: &'static str,
     pub title: &'static str,
     pub description: &'static str,
-    /// JSON-Schema der Parameter (Objekt).
+    /// JSON schema of the parameters (an object).
     pub params: Value,
     pub effect: Effect,
 }
@@ -116,12 +167,14 @@ pub struct Spec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorKind {
-    /// Parameter fehlen, sind falsch oder werden nicht unterstützt.
+    /// Parameters are missing, wrong or not supported.
     InvalidArgs,
-    /// Befehl oder Modell gibt es nicht.
+    /// There is no such command, model or chat.
     NotFound,
-    /// Das Backend kann das nicht.
+    /// The backend, or this machine, cannot do that.
     Unsupported,
+    /// The path lies outside the folders the caller may use.
+    Denied,
     Cancelled,
     Failed,
 }
@@ -146,7 +199,7 @@ impl CmdError {
         Self::new(ErrorKind::Failed, message)
     }
     pub fn cancelled() -> Self {
-        Self::new(ErrorKind::Cancelled, "abgebrochen")
+        Self::new(ErrorKind::Cancelled, "cancelled")
     }
 }
 
@@ -164,17 +217,17 @@ pub trait Command: Send + Sync {
     async fn run(&self, ctx: &Ctx, args: Value) -> Result<Value, CmdError>;
 }
 
-/// Liest Parameter aus JSON; `null` gilt als leeres Objekt.
+/// Reads parameters from JSON; `null` counts as an empty object.
 pub fn parse_args<T: DeserializeOwned>(args: Value) -> Result<T, CmdError> {
     let args = if args.is_null() { json!({}) } else { args };
-    serde_json::from_value(args).map_err(|e| CmdError::invalid(format!("Parameter: {e}")))
+    serde_json::from_value(args).map_err(|e| CmdError::invalid(format!("parameters: {e}")))
 }
 
 pub fn to_value<T: Serialize>(v: &T) -> Result<Value, CmdError> {
-    serde_json::to_value(v).map_err(|e| CmdError::failed(format!("Ergebnis nicht darstellbar: {e}")))
+    serde_json::to_value(v).map_err(|e| CmdError::failed(format!("the result cannot be serialized: {e}")))
 }
 
-/// Verbindet eine typisierte Befehlsfunktion mit dem Register.
+/// Connects a typed command function to the registry.
 macro_rules! command {
     ($ty:ident, $id:literal, $title:literal, $desc:literal, $effect:expr, $params:expr, $f:path) => {
         pub(crate) struct $ty;
@@ -194,7 +247,7 @@ macro_rules! command {
 }
 pub(crate) use command;
 
-/// Ein Schritt in [`Registry::batch`].
+/// One step of [`Registry::batch`].
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Step {
@@ -205,15 +258,15 @@ pub struct Step {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct BatchFailure {
-    /// Index des fehlgeschlagenen Schritts (ab 0).
+    /// Index of the failed step (from 0).
     pub index: usize,
     pub command: String,
     pub error: CmdError,
 }
 
-/// Ergebnis von [`Registry::batch`]: die Ergebnisse der erfolgreichen Schritte
-/// und, falls einer fehlschlug, welcher. Danach läuft kein Schritt mehr.
-/// Bereits ausgeführte Schritte werden nicht zurückgenommen.
+/// Result of [`Registry::batch`]: the results of the steps that succeeded and,
+/// if one failed, which. No step runs after it. Steps that already ran are not
+/// undone.
 #[derive(Debug, Clone, Serialize)]
 pub struct BatchResult {
     pub results: Vec<Value>,
@@ -229,21 +282,38 @@ impl Registry {
         Self { commands: Vec::new() }
     }
 
-    /// Alle eingebauten Befehle.
+    /// Every built-in command.
     pub fn with_defaults() -> Self {
         let mut r = Self::empty();
-        r.add(Box::new(links::Cmd));
-        r.add(Box::new(doctor::Cmd));
-        r.add(Box::new(models::Cmd));
-        r.add(Box::new(hub::SearchCmd));
-        r.add(Box::new(chat::Cmd));
+        let all: [Box<dyn Command>; 16] = [
+            Box::new(links::Cmd),
+            Box::new(doctor::Cmd),
+            Box::new(settings::GetCmd),
+            Box::new(settings::SetCmd),
+            Box::new(models::Cmd),
+            Box::new(fit::InfoCmd),
+            Box::new(fit::FitCmd),
+            Box::new(hub::SearchCmd),
+            Box::new(hub::FilesCmd),
+            Box::new(hub::PullCmd),
+            Box::new(secrets::StatusCmd),
+            Box::new(secrets::ClearCmd),
+            Box::new(chat::Cmd),
+            Box::new(chats::ListCmd),
+            Box::new(chats::GetCmd),
+            Box::new(chats::DeleteCmd),
+        ];
+        for cmd in all {
+            r.add(cmd);
+        }
         r
     }
 
-    /// Fügt einen Befehl hinzu. Eine doppelte ID ist ein Programmierfehler.
+    /// Adds a command. A command whose id is taken replaces the earlier one, so
+    /// an id always names exactly one command.
     pub fn add(&mut self, cmd: Box<dyn Command>) {
         let id = cmd.spec().id;
-        assert!(self.get(id).is_none(), "Befehl {id} doppelt registriert");
+        self.commands.retain(|c| c.spec().id != id);
         self.commands.push(cmd);
     }
 
@@ -255,11 +325,11 @@ impl Registry {
         self.commands.iter().map(|c| c.spec()).collect()
     }
 
-    /// Führt Befehl `id` aus. Bricht ab, sobald `ctx.cancel` ausgelöst wird.
+    /// Runs command `id`. Stops as soon as `ctx.cancel` fires.
     pub async fn run(&self, id: &str, args: Value, ctx: &Ctx) -> Result<Value, CmdError> {
         let Some(cmd) = self.get(id) else {
             let ids: Vec<&str> = self.commands.iter().map(|c| c.spec().id).collect();
-            return Err(CmdError::not_found(format!("unbekannter Befehl {id:?}; vorhanden: {}", ids.join(", "))));
+            return Err(CmdError::not_found(format!("unknown command {id:?}; there are: {}", ids.join(", "))));
         };
         if ctx.cancel.is_cancelled() {
             return Err(CmdError::cancelled());
@@ -271,17 +341,14 @@ impl Registry {
         }
     }
 
-    /// Führt Schritte nacheinander aus und hält beim ersten Fehler an.
+    /// Runs steps one after the other and stops at the first failure.
     pub async fn batch(&self, steps: &[Step], ctx: &Ctx) -> BatchResult {
         let mut results = Vec::with_capacity(steps.len());
         for (index, step) in steps.iter().enumerate() {
             match self.run(&step.command, step.args.clone(), ctx).await {
                 Ok(v) => results.push(v),
                 Err(error) => {
-                    return BatchResult {
-                        results,
-                        failed: Some(BatchFailure { index, command: step.command.clone(), error }),
-                    }
+                    return BatchResult { results, failed: Some(BatchFailure { index, command: step.command.clone(), error }) };
                 }
             }
         }
@@ -293,13 +360,20 @@ impl Registry {
 mod tests {
     use super::*;
 
+    /// A context that touches neither the user's settings nor their chats.
     fn ctx() -> Ctx {
-        Ctx::with_defaults()
+        let chats = ChatStore::open(std::env::temp_dir().join("llmcraft-test-chats-unused"));
+        Ctx::new(Arc::new(Engine::with_defaults()), Arc::new(Hub::with_token(None)), SettingsHandle::in_memory(), Arc::new(chats))
     }
 
     #[test]
     fn ids_are_unique_and_schemas_are_objects() {
         let r = Registry::with_defaults();
+        let mut ids: Vec<&str> = r.list().iter().map(|s| s.id).collect();
+        let registered = ids.len();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), registered, "an id is registered twice");
         for s in r.list() {
             assert_eq!(s.params["type"], "object", "{}", s.id);
             assert_eq!(s.params["additionalProperties"], false, "{}", s.id);
@@ -328,6 +402,32 @@ mod tests {
         let r = Registry::with_defaults().batch(&steps, &ctx()).await;
         assert_eq!(r.results.len(), 1);
         assert_eq!(r.failed.unwrap().index, 1);
+    }
+
+    struct Nowhere;
+
+    impl PathPolicy for Nowhere {
+        fn read(&self, path: &Path) -> Result<PathBuf, String> {
+            Err(format!("{} is outside the read roots", path.display()))
+        }
+        fn write(&self, path: &Path) -> Result<PathBuf, String> {
+            Err(format!("{} is outside the write roots", path.display()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_policy_denies_paths_before_anything_is_touched() {
+        let c = ctx().with_policy(Arc::new(Nowhere));
+        let r = Registry::with_defaults();
+        let file = std::env::temp_dir().join("llmcraft-test-policy.gguf");
+        std::fs::write(&file, b"GGUF").unwrap();
+        let e = r.run("model.info", json!({"target": file}), &c).await.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Denied);
+        let e = r.run("chats.delete", json!({"id": "abc"}), &c).await.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Denied);
+        let e = r.run("settings.set", json!({"models_dir": std::env::temp_dir()}), &c).await.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Denied);
+        let _ = std::fs::remove_file(file);
     }
 
     #[tokio::test]

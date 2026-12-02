@@ -17,6 +17,16 @@ llmc-hub = { path = "crates/llmc-hub" }
 llmc-engine = { path = "crates/llmc-engine" }
 llmc-infer = { path = "crates/llmc-infer" }
 llmc-commands = { path = "crates/llmc-commands" }
+llmc-l10n = { path = "crates/llmc-l10n" }
+
+# craft-libs der Craft-Suite: alle Crates am selben Stand (ein `rev` für alle).
+craft = { git = "https://github.com/storytold/craft-libs", rev = "82ae5969349f2f70175011e01983eea32e4ae905" }
+craft-atomic = { git = "https://github.com/storytold/craft-libs", rev = "82ae5969349f2f70175011e01983eea32e4ae905" }
+craft-i18n = { git = "https://github.com/storytold/craft-libs", rev = "82ae5969349f2f70175011e01983eea32e4ae905" }
+craft-i18n-build = { git = "https://github.com/storytold/craft-libs", rev = "82ae5969349f2f70175011e01983eea32e4ae905" }
+craft-mcp = { git = "https://github.com/storytold/craft-libs", rev = "82ae5969349f2f70175011e01983eea32e4ae905" }
+craft-mcp-server = { git = "https://github.com/storytold/craft-libs", rev = "82ae5969349f2f70175011e01983eea32e4ae905" }
+craft-settings = { git = "https://github.com/storytold/craft-libs", rev = "82ae5969349f2f70175011e01983eea32e4ae905" }
 
 anyhow = "1"
 thiserror = "2"
@@ -31,6 +41,11 @@ sha2 = "0.10"
 dirs = "6"
 clap = { version = "4", features = ["derive", "env"] }
 indicatif = "0.17"
+# Schlüsselbund des Systems, dieselbe Version wie craft-suite-account in craft-libs.
+keyring = "4.2"
+keyring-core = "1"
+web-time = "1.1"
+log = "0.4"
 
 [workspace.lints.rust]
 # `unsafe` nur in den Modulen, die AGENTS.md nennt; dort mit `allow` und `// SAFETY:`.

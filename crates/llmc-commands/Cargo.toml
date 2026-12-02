@@ -10,6 +10,7 @@ repository.workspace = true
 [dependencies]
 llmc-core.workspace = true
 llmc-engine.workspace = true
+llmc-gguf.workspace = true
 llmc-hub.workspace = true
 llmc-hw.workspace = true
 serde.workspace = true
@@ -19,6 +20,14 @@ tokio-util.workspace = true
 futures-util.workspace = true
 async-trait.workspace = true
 reqwest.workspace = true
+craft-atomic.workspace = true
+craft-settings.workspace = true
+keyring.workspace = true
+keyring-core.workspace = true
+web-time.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
 
 [lints]
 workspace = true

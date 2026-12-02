@@ -101,13 +101,19 @@ impl Variant {
 }
 
 impl Hub {
+    /// Mit dem Token aus der Umgebungsvariable `HF_TOKEN`, falls gesetzt.
     pub fn new() -> Self {
+        Self::with_token(std::env::var("HF_TOKEN").ok())
+    }
+
+    /// Mit diesem Token (z. B. aus dem Schlüsselbund); `None` oder leer: ohne.
+    pub fn with_token(token: Option<String>) -> Self {
         let http = reqwest::Client::builder()
-            .user_agent(concat!("llmcraft-cli/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("llmcraft/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(std::time::Duration::from_secs(15))
             .build()
             .unwrap_or_default();
-        let token = std::env::var("HF_TOKEN").ok().filter(|t| !t.trim().is_empty());
+        let token = token.map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
         Self { http, token }
     }
 

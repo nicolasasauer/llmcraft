@@ -1,6 +1,6 @@
-//! `app.links`: wohin man sich wenden kann (wie `app.links` in DeckCraft).
+//! `app.links`: where to turn (like `app.links` in DeckCraft).
 
-use crate::{command, schema, CmdError, Ctx, Effect};
+use crate::{CmdError, Ctx, Effect, command, schema};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -10,11 +10,11 @@ pub struct LinksArgs {}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Links {
-    /// Quellcode von LLM Craft.
+    /// LLM Craft's source code.
     pub source: &'static str,
-    /// Die ArtCraft-Suite, zu der LLM Craft gehören soll.
+    /// The ArtCraft suite LLM Craft is built for.
     pub suite: &'static str,
-    /// Community der Suite.
+    /// The suite's community.
     pub suite_community: &'static str,
 }
 
@@ -30,7 +30,7 @@ command!(
     Cmd,
     "app.links",
     "Links",
-    "Quellcode von LLM Craft und Links der ArtCraft-Suite.",
+    "LLM Craft's source code and the links of the ArtCraft suite.",
     Effect::Read,
     schema::object(json!({}), &[]),
     links

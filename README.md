@@ -52,6 +52,7 @@ llmcraft-cli install-shortcut
 | `fit <ziel> [--ctx N] [--kv f16\|q8_0\|q4_0]` | passt das Modell in den Grafikspeicher? |
 | `pull <besitzer/repo> [--quant Q4_K_M]` | herunterladen, fortsetzbar, mit SHA-256-Prüfung |
 | `run <modell> [-p "Frage"]` | chatten; ohne `-p` interaktiv |
+| `bench <modell> --ctx 2048,8192 [--gen 128] [--reps 3]` | misst Prompt-Verarbeitung und Generierung (Tokens/s) und die Zeit bis zum ersten Token je Kontextlänge, mit Median und Streuung |
 | `serve [--port 11500]` | OpenAI-kompatibler API-Server für andere Crafts und Werkzeuge |
 | `monitor [--record datei.jsonl]` | Auslastung von CPU, RAM und GPU laufend, dazu die Prozesse, die am meisten brauchen (Inferenz-Dienste immer); `--record` hängt jede Messung als JSON-Zeile an |
 | `ui` | startet die Desktop-App |
@@ -60,6 +61,14 @@ llmcraft-cli install-shortcut
 `<ziel>` ist eine GGUF-Datei, ein lokales Modell (`llmcraft/name`) oder ein Hugging-Face-Repo. Jeder Befehl antwortet mit `--json` maschinenlesbar, `run --json` gibt ein Ereignis pro Zeile aus.
 
 Bei `run` geht die Antwort nach stdout. Phasen, Denkschritte und Messwerte gehen nach stderr, damit sich die Antwort sauber weiterleiten lässt.
+
+### Bench
+
+```powershell
+llmcraft-cli bench ollama/qwen3:8b --ctx 2048,8192 --gen 128 --reps 3
+```
+
+Gemessen wird über dieselbe Schnittstelle wie beim Chatten, also für jedes Backend gleich. Je Kontextlänge lädt zuerst ein Aufwärmlauf das Modell (zählt nicht) und misst, wie viele Tokens ein Füllwort ergibt. Danach füllt jeder Lauf den Kontext zu gut zwei Dritteln mit einem Prompt und lässt `--gen` Tokens erzeugen. Jeder Prompt beginnt anders, damit kein Prompt-Cache greift; bei der eigenen Engine kommen nur die ersten Tokens der Chat-Vorlage aus dem Cache, das steht als Hinweis unter der Tabelle. Die Tabelle zeigt den Median über die Läufe und die relative Standardabweichung, `--json` alle Einzelläufe mit Median, Min, Max und Standardabweichung. Was ein Backend nicht meldet, bleibt `—` mit Grund. Kontext 0, eine Länge über der Trainingslänge des Modells oder zu wenig Platz neben `--gen` werden mit Grund abgelehnt. LM Studio nimmt die Kontextlänge nur beim Laden an und lehnt eine Bench deshalb ab. Diagramme in der App folgen später.
 
 ## Eigene Inferenz-Engine
 
@@ -72,6 +81,7 @@ Die Crate `llmc-infer` ist in reinem Rust geschrieben und läuft im selben Proze
 - **Tokenizer:** Byte-BPE (Qwen, Llama 3, SmolLM, Mistral Nemo/Tekken, GPT-2) und SentencePiece (Llama 2, Mistral, Gemma, Phi-3) aus den GGUF-Metadaten. Nutzertext kann keine Steuertokens einschleusen. Kennt die Engine die Vorzerlegung eines Modells nicht, sagt sie das beim Laden, statt stillschweigend abzuweichen.
 - **Chat-Vorlagen:** ChatML, Llama 3, Gemma, Phi-3/4, Mistral (drei Varianten), Llama 2, DeepSeek R1, Granite. Erkannt wird an der Vorlage in der Datei, der Prompt wird selbst gebaut.
 - **Denkschritte:** `<think>…</think>` wird getrennt gestreamt. Bei Qwen 3 lässt sich das Denken abschalten.
+- **Tool-Aufrufe:** Tool-Definitionen kommen im Wortlaut der Modellvorlage ins Prompt, Aufrufe werden aus der Ausgabe gelesen und als eigenes Ereignis (`tool_call`) gemeldet. Unterstützt sind JSON in `<tool_call>` (Qwen 2.5/3 und andere ChatML-Modelle) und Llama 3.1 und neuer. Andere Vorlagen, auch das XML-Format von Qwen 3.5 und Qwen3-Coder, lehnen Tools mit Grund ab. Schemas und Tool-Ergebnisse gehen als Text ins Prompt und können keine Steuertokens einschleusen. Was sich nicht als Aufruf lesen lässt, bleibt Antworttext. Die Adapter `llamacpp`, `ollama` und `lmstudio` reichen Tools und Aufrufe im Format ihres Servers durch.
 - **Sampling:** Temperatur, top-k, top-p, min-p, Wiederholungsstrafe, Seed, Stopptexte.
 - **KV-Cache-Wiederverwendung:** Bei Folgefragen wird nur der neue Teil des Verlaufs gerechnet.
 - **Abbrechen:** Hört niemand mehr zu (Client getrennt, App geschlossen), endet die Rechnung, auch schon während des Prompts.
@@ -79,7 +89,7 @@ Die Crate `llmc-infer` ist in reinem Rust geschrieben und läuft im selben Proze
 
 Geprüft gegen llama.cpp: Der Tokenizer liefert bei allen Testdaten von llama.cpp dasselbe Ergebnis (Qwen 2, Qwen 3.5, Llama 3, Llama 2, Phi-3, GPT-2, dazu SmolLM und Tekken mit eigenen Grenzfällen). Die Logits stimmen für alle sieben Architekturen überein, und bei allen Quantisierungen liegt die Engine gegenüber den exakt entpackten Gewichten mindestens so nah wie llama.cpp.
 
-Diese Vergleiche laufen als Tests mit (`cargo test -p llmc-infer`): Winzige Modelle aller Architekturen werden im Test erzeugt und gegen Referenz-Logits aus llama.cpp gerechnet, jeder Quantisierungstyp gegen Zeilen, die llama.cpp quantisiert und gguf-py entpackt hat. Die Referenzdaten liegen unter `crates/llmc-infer/tests/data` und lassen sich mit `tests/tools/make_reference.py` erneuern. Werkzeuge für echte Modelle (Logits vergleichen, Tempo messen) liegen unter `crates/llmc-infer/examples/`. Die CI baut und testet auf Linux (x86-64 und ARM64), macOS (Apple Silicon) und Windows.
+Diese Vergleiche laufen als Tests mit (`cargo test -p llmc-infer`): Winzige Modelle aller Architekturen werden im Test erzeugt und gegen Referenz-Logits aus llama.cpp gerechnet, jeder Quantisierungstyp gegen Zeilen, die llama.cpp quantisiert und gguf-py entpackt hat. Die Referenzdaten liegen unter `crates/llmc-infer/tests/data` und lassen sich mit `tests/tools/make_reference.py` erneuern. Prompts mit Tools lassen sich gegen die Jinja-Vorlage eines Modells prüfen: `examples/tools_render.rs` und `tests/tools/tools_render.py` rendern denselben Verlauf (für Qwen 2.5, Qwen 3, Llama 3.1 und 3.2 zeichengleich). Werkzeuge für echte Modelle (Logits vergleichen, Tempo messen) liegen unter `crates/llmc-infer/examples/`. Die CI baut und testet auf Linux (x86-64 und ARM64), macOS (Apple Silicon) und Windows.
 
 **Tempo:** Die Engine ist auf Korrektheit und Übertragbarkeit gebaut, nicht auf Höchsttempo. llama.cpp ist auf derselben CPU derzeit um ein Mehrfaches schneller (gemessen auf einem AVX-512-Rechner mit einem kleinen Testmodell: etwa 4- bis 8-mal). Wer das Tempo braucht, nimmt bis auf Weiteres `llama-server` als optionales Backend. `cargo run -p llmc-infer --release --example bench -- modell.gguf` misst es auf dem eigenen Rechner.
 
@@ -96,7 +106,7 @@ Noch nicht dabei: Rechnen auf der GPU. Bis dahin kann ein vorhandener `llama-ser
 | `batch` | mehrere Befehle nacheinander, Halt beim ersten Fehler |
 | `chat` | ein lokales Modell antworten lassen (Kurzform für `chat.send`) |
 
-Befehle bisher: `app.links`, `app.doctor`, `models.list`, `models.load`, `models.unload`, `models.pin`, `models.unpin`, `hub.search`, `chat.send`. Sie liegen im Crate `llmc-commands` und lassen sich auch direkt aus Rust aufrufen (typisierte Funktionen wie `llmc_commands::chat`).
+Befehle bisher: `app.links`, `app.doctor`, `models.list`, `hub.search`, `chat.send`, `bench.run`, `models.load`, `models.unload`, `models.pin`, `models.unpin`. Sie liegen im Crate `llmc-commands` und lassen sich auch direkt aus Rust aufrufen (typisierte Funktionen wie `llmc_commands::chat`).
 
 Einbinden, z. B. in Claude Code:
 
@@ -114,6 +124,8 @@ claude mcp add llmcraft -- C:\Pfad\zu\llmcraft-mcp.exe
 | `lmstudio` | was LM Studio installiert hat | optional: laufender LM-Studio-Server (`LMSTUDIO_URL`) |
 
 Modellnamen tragen das Backend als Präfix (`llmcraft/Qwen3-8B-Q4_K_M`, `ollama/qwen3:8b`). Ohne Präfix wird ein Name aufgelöst, solange er eindeutig ist. Ist dieselbe Datei über mehrere Backends erreichbar, gewinnt die eigene Engine. Alte Namen mit `llamacpp/` laufen ohne `llama-server` automatisch über die eigene Engine.
+
+**Sampling:** Temperatur, top-p, top-k, min-p, Wiederholungsstrafe (`repeat_penalty`) mit Fenster (`repeat_last_n`), Seed, Höchstzahl der Tokens und Stopptexte gelten für alle Backends: in der Werkbank (Inspector, „Sampling: eigene Werte“), bei `run` (`--top-k`, `--min-p`, `--repeat-penalty`, `--repeat-last-n` …), in `chat.send` und in `serve`. Nicht gesetzt heißt immer: Vorgabe des Backends. Werte außerhalb ihrer Grenzen werden abgelehnt (etwa top-p und min-p nur zwischen 0 und 1, Wiederholungsstrafe größer als 0 und höchstens 10). LM Studio kennt weder min-p noch das Fenster der Strafe; eine Anfrage damit wird mit Grund abgelehnt, statt die Werte still zu übergehen.
 
 Die fremden Backends sind reine Umstiegshilfen. Laufen sie nicht, erscheint das nur als Hinweis und blockiert nichts.
 
@@ -142,7 +154,7 @@ llmcraft-cli serve                       # http://127.0.0.1:11500/v1
 llmcraft-cli serve --host 0.0.0.0 --token geheim   # im Heimnetz, nur mit Token
 ```
 
-OpenAI-kompatibel: `GET /v1/models`, `POST /v1/chat/completions` mit und ohne Streaming. Als Zusatzfeld nimmt `chat/completions` `keep_alive` an (Sekunden oder `30s`, `5m`, `2h`, wie bei Ollama). `/v1/models` nennt je Modell zusätzlich `state` (`loaded`/`not_loaded`), `context_length`, `pinned` und `keep_alive_remaining_s`. Denkschritte kommen getrennt als `reasoning_content`, `stream_options.include_usage` liefert die Tokenzahlen. `stop` wird unterstützt. Nicht unterstützte Parameter, die das Ergebnis ändern würden (`n > 1`, `tools`, `logprobs`, `response_format` außer Text, Bilder), werden mit `400` und Grund abgelehnt, unbekannte Zusatzfelder toleriert.
+OpenAI-kompatibel: `GET /v1/models`, `POST /v1/chat/completions` mit und ohne Streaming. Als Zusatzfeld nimmt `chat/completions` `keep_alive` an (Sekunden oder `30s`, `5m`, `2h`, wie bei Ollama). `/v1/models` nennt je Modell zusätzlich `state` (`loaded`/`not_loaded`), `context_length`, `pinned` und `keep_alive_remaining_s`. Denkschritte kommen getrennt als `reasoning_content`, `stream_options.include_usage` liefert die Tokenzahlen. `stop` wird unterstützt, dazu wie bei llama-server und vLLM die Zusatzfelder `top_k` (`-1` oder `0` = aus), `min_p`, `repeat_penalty` (oder `repetition_penalty`) und `repeat_last_n`. Nicht unterstützte Parameter, die das Ergebnis ändern würden (`n > 1`, `tools`, `logprobs`, `response_format` außer Text, Bilder, `frequency_penalty` und `presence_penalty` ungleich 0), werden mit `400` und Grund abgelehnt, ebenso Werte außerhalb ihrer Grenzen oder vom falschen Typ. Unbekannte Zusatzfelder werden toleriert.
 
 Auf localhost muss der `Host`-Kopf der Anfrage zu localhost passen; das schützt vor Webseiten, die den Browser per DNS-Rebinding auf den lokalen Server lenken. Trennt ein Client die Verbindung, endet die Rechnung.
 

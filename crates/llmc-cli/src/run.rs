@@ -27,6 +27,18 @@ pub struct RunArgs {
     pub temperature: Option<f32>,
     #[arg(long)]
     pub top_p: Option<f32>,
+    /// Nur die k wahrscheinlichsten Tokens; 0 = aus
+    #[arg(long)]
+    pub top_k: Option<u32>,
+    /// Mindestanteil an der höchsten Wahrscheinlichkeit; 0 = aus
+    #[arg(long)]
+    pub min_p: Option<f32>,
+    /// Wiederholungsstrafe; 1 = aus
+    #[arg(long)]
+    pub repeat_penalty: Option<f32>,
+    /// Fenster der Wiederholungsstrafe in Tokens
+    #[arg(long)]
+    pub repeat_last_n: Option<u32>,
     #[arg(long)]
     pub max_tokens: Option<u32>,
     #[arg(long)]
@@ -48,7 +60,7 @@ pub struct RunArgs {
     pub hide_reasoning: bool,
 }
 
-fn parse_gpu(s: &str) -> Result<GpuMode, String> {
+pub(crate) fn parse_gpu(s: &str) -> Result<GpuMode, String> {
     match s {
         "auto" => Ok(GpuMode::Auto),
         "max" => Ok(GpuMode::Max),
@@ -58,11 +70,26 @@ fn parse_gpu(s: &str) -> Result<GpuMode, String> {
 }
 
 pub async fn run(args: RunArgs, json: bool) -> Result<i32> {
+    sampling(&args).validate().map_err(|e| anyhow!(e))?;
     let engine = Engine::with_defaults();
     let model = engine.resolve(&args.model).await.map_err(|e| anyhow!(e))?;
     let result = session(&engine, &model, &args, json).await;
     engine.shutdown().await;
     result
+}
+
+fn sampling(args: &RunArgs) -> Sampling {
+    Sampling {
+        temperature: args.temperature,
+        top_p: args.top_p,
+        top_k: args.top_k,
+        min_p: args.min_p,
+        repeat_penalty: args.repeat_penalty,
+        repeat_last_n: args.repeat_last_n,
+        max_tokens: args.max_tokens,
+        seed: args.seed,
+        stop: Vec::new(),
+    }
 }
 
 async fn session(engine: &Engine, model: &ModelEntry, args: &RunArgs, json: bool) -> Result<i32> {
@@ -141,7 +168,7 @@ async fn turn(
     let req = ChatRequest {
         model: model.id.clone(),
         messages: history.to_vec(),
-        sampling: Sampling { temperature: args.temperature, top_p: args.top_p, max_tokens: args.max_tokens, seed: args.seed, stop: Vec::new() },
+        sampling: sampling(args),
         load: LoadOptions { context_length: args.ctx, gpu: args.gpu, keep_alive: None },
         think: if args.think {
             Some(true)
@@ -150,6 +177,7 @@ async fn turn(
         } else {
             None
         },
+        tools: Vec::new(),
     };
 
     let stream = engine.chat(model, req);
@@ -215,6 +243,13 @@ async fn turn(
                 }
                 answer.push_str(&text);
             }
+            Event::ToolCall { call } => {
+                started = true;
+                if !json {
+                    eprintln!("{}", ui::dim(&format!("[Tool] {}({})", call.name, call.arguments)));
+                }
+            }
+            Event::ToolResult { .. } | Event::ApprovalNeeded { .. } => {}
             Event::Done { metrics } => {
                 if !json {
                     if !answer.ends_with('\n') {

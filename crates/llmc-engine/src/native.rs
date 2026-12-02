@@ -11,8 +11,8 @@ use crate::local::{gguf_total_size, local_models};
 use crate::pool::{Lease, Limits, Pool};
 use crate::{Backend, BackendHealth, LoadReport, ModelEntry, ModelState, DEFAULT_CONTEXT};
 use async_trait::async_trait;
-use llmc_core::{ChatRequest, Event, Fact, GpuMode, LoadOptions, Metrics, Phase, Role, DEFAULT_KEEP_ALIVE_SECS};
-use llmc_infer::{GenEvent, GenerateParams, Msg, SamplerConfig, Session};
+use llmc_core::{ChatRequest, Event, Fact, GpuMode, LoadOptions, Metrics, Phase, Role, Sampling, ToolCall, DEFAULT_KEEP_ALIVE_SECS};
+use llmc_infer::{CallMsg, GenEvent, GenerateParams, Msg, SamplerConfig, Session, StopReason, Tool};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -309,34 +309,45 @@ fn run(
     send(Event::status(Phase::Accepted));
     send(Event::status_note(Phase::ProcessingPrompt, format!("Vorlage: {}", session.template.name())));
 
+    let calls: Vec<Vec<CallMsg>> = req
+        .messages
+        .iter()
+        .map(|m| m.tool_calls.iter().map(|c| CallMsg { name: c.name.clone(), arguments: c.arguments.clone() }).collect())
+        .collect();
     let msgs: Vec<Msg> = req
         .messages
         .iter()
-        .map(|m| Msg {
+        .zip(&calls)
+        .map(|(m, calls)| Msg {
             role: match m.role {
                 Role::System => llmc_infer::Role::System,
                 Role::User => llmc_infer::Role::User,
                 Role::Assistant => llmc_infer::Role::Assistant,
+                Role::Tool => llmc_infer::Role::Tool,
             },
             content: &m.content,
+            tool_calls: calls,
         })
         .collect();
+    let tools: Vec<Tool> = req
+        .tools
+        .iter()
+        .map(|t| Tool { name: t.name.clone(), description: t.description.clone(), parameters: t.parameters.clone() })
+        .collect();
     let s = &req.sampling;
-    let defaults = SamplerConfig::default();
     let params = GenerateParams {
-        sampler: SamplerConfig {
-            temperature: s.temperature.unwrap_or(defaults.temperature),
-            top_p: s.top_p.unwrap_or(defaults.top_p),
-            seed: s.seed,
-            ..defaults
-        },
+        sampler: sampler_config(s),
         max_tokens: s.max_tokens.map(|n| n as usize),
         think: req.think,
         stop: s.stop.clone(),
+        tools,
     };
 
     let gen_start = Instant::now();
     let mut first: Option<Instant> = None;
+    let mut n_calls = 0usize;
+    // Eindeutig über Anfragen hinweg, damit sich Kennungen im Verlauf nicht doppeln.
+    let call_base = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
     let stats = session.chat(&msgs, &params, |ev| match ev {
         // Auch während des Prompts merken, wenn niemand mehr zuhört.
         GenEvent::Prompt { .. } => alive(),
@@ -348,6 +359,12 @@ fn run(
         GenEvent::Content(text) => {
             first.get_or_insert_with(Instant::now);
             alive() && send(Event::Delta { text })
+        }
+        GenEvent::ToolCall { name, arguments } => {
+            first.get_or_insert_with(Instant::now);
+            n_calls += 1;
+            let call = ToolCall { id: format!("call_{call_base:x}_{n_calls}"), name, arguments };
+            alive() && send(Event::ToolCall { call })
         }
     })?;
     // Modell sofort zurückgeben: die nächste Anfrage muss nicht auf das
@@ -379,7 +396,51 @@ fn run(
     } else {
         Fact::unknown("keine Tokens erzeugt")
     };
-    m.stop_reason = Fact::known(stats.stop.as_str().to_string());
+    // Wie in der OpenAI-API: eine Antwort, die mit Tool-Aufrufen endet, hat den Grund `tool_calls`.
+    m.stop_reason = Fact::known(if n_calls > 0 && stats.stop == StopReason::Stop {
+        "tool_calls".to_string()
+    } else {
+        stats.stop.as_str().to_string()
+    });
     send(Event::Done { metrics: m });
     Ok(())
+}
+
+/// Bildet die Sampling-Parameter auf den Sampler ab; fehlende Werte bleiben bei
+/// den Vorgaben des Samplers (wie llama.cpp).
+fn sampler_config(s: &Sampling) -> SamplerConfig {
+    let d = SamplerConfig::default();
+    SamplerConfig {
+        temperature: s.temperature.unwrap_or(d.temperature),
+        top_k: s.top_k.map_or(d.top_k, |k| k as usize),
+        top_p: s.top_p.unwrap_or(d.top_p),
+        min_p: s.min_p.unwrap_or(d.min_p),
+        repeat_penalty: s.repeat_penalty.unwrap_or(d.repeat_penalty),
+        repeat_last_n: s.repeat_last_n.map_or(d.repeat_last_n, |n| n as usize),
+        seed: s.seed,
+    }
+}
+
+#[cfg(test)]
+mod sampling_tests {
+    use super::sampler_config;
+    use llmc_core::Sampling;
+
+    #[test]
+    fn maps_all_fields_and_keeps_defaults() {
+        let d = sampler_config(&Sampling::default());
+        assert_eq!((d.top_k, d.min_p, d.repeat_penalty, d.repeat_last_n), (40, 0.05, 1.0, 64));
+        let c = sampler_config(&Sampling {
+            temperature: Some(0.3),
+            top_p: Some(0.9),
+            top_k: Some(0),
+            min_p: Some(0.1),
+            repeat_penalty: Some(1.2),
+            repeat_last_n: Some(128),
+            seed: Some(7),
+            ..Default::default()
+        });
+        assert_eq!((c.temperature, c.top_p, c.top_k, c.min_p), (0.3, 0.9, 0, 0.1));
+        assert_eq!((c.repeat_penalty, c.repeat_last_n, c.seed), (1.2, 128, Some(7)));
+    }
 }

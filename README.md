@@ -84,6 +84,25 @@ Diese Vergleiche laufen als Tests mit (`cargo test -p llmc-infer`): Winzige Mode
 
 Noch nicht dabei: Rechnen auf der GPU. Bis dahin kann ein vorhandener `llama-server` als optionales Backend die GPU übernehmen.
 
+## MCP-Server
+
+`llmcraft-mcp` macht LLM Craft für Agents steuerbar, in derselben Form wie die anderen Crafts der ArtCraft-Suite (Protokoll über `craft-mcp-server` aus den craft-libs). Er spricht MCP über stdio:
+
+| Werkzeug | Zweck |
+|---|---|
+| `list_commands` | alle Befehle mit Parameter-Schema und Wirkung (`read`, `network`, `load`, `files`) |
+| `run_command` | einen Befehl ausführen |
+| `batch` | mehrere Befehle nacheinander, Halt beim ersten Fehler |
+| `chat` | ein lokales Modell antworten lassen (Kurzform für `chat.send`) |
+
+Befehle bisher: `app.links`, `app.doctor`, `models.list`, `hub.search`, `chat.send`. Sie liegen im Crate `llmc-commands` und lassen sich auch direkt aus Rust aufrufen (typisierte Funktionen wie `llmc_commands::chat`).
+
+Einbinden, z. B. in Claude Code:
+
+```powershell
+claude mcp add llmcraft -- C:\Pfad\zu\llmcraft-mcp.exe
+```
+
 ## Backends
 
 | Backend | Modelle | Voraussetzung |
@@ -135,6 +154,8 @@ Hinweis für Windows: Ein geladenes Modell ist als Datei gesperrt und lässt sic
 | `llmc-hub` | Hugging Face: Suche, Dateiliste, Kopf per Range, fortsetzbarer Download |
 | `llmc-infer` | die eigene Inferenz-Engine: GGUF laden, Tokenizer, Chat-Vorlagen, Transformer, Sampling |
 | `llmc-engine` | Backends `llmcraft` (eigene Engine), optional `llamacpp`, `ollama`, `lmstudio` hinter einem Trait, Herzschlag bei Stille |
+| `llmc-commands` | Befehlsregister: jede Aktion ist ein Befehl (typisiert und als JSON) |
+| `llmc-mcp` | `llmcraft-mcp`, MCP-Server über stdio |
 | `llmc-cli` | `llmcraft-cli` |
 | `llmc-app` | `llmcraft`, die Desktop-App auf dem Craft-Framework |
 

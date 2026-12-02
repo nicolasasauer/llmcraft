@@ -1479,6 +1479,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-mcp-server"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=82ae5969349f2f70175011e01983eea32e4ae905#82ae5969349f2f70175011e01983eea32e4ae905"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "craft-pages"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=82ae5969349f2f70175011e01983eea32e4ae905#82ae5969349f2f70175011e01983eea32e4ae905"
@@ -3999,6 +4007,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "llmc-commands"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "futures-util",
+ "llmc-core",
+ "llmc-engine",
+ "llmc-hub",
+ "llmc-hw",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "llmc-core"
 version = "0.1.0"
 dependencies = [
@@ -4063,6 +4088,17 @@ dependencies = [
  "memmap2",
  "num_cpus",
  "rayon",
+]
+
+[[package]]
+name = "llmc-mcp"
+version = "0.1.0"
+dependencies = [
+ "craft-mcp-server",
+ "llmc-commands",
+ "serde_json",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]

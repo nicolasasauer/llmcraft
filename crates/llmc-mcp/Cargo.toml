@@ -1,0 +1,19 @@
+[package]
+name = "llmc-mcp"
+description = "llmcraft-mcp: LLM Craft als MCP-Server (stdio), gebaut auf craft-mcp-server der Craft-Suite"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "llmcraft-mcp"
+path = "src/main.rs"
+
+[dependencies]
+llmc-commands.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+# Derselbe Stand von craft-libs wie in llmc-app, damit nur einer im Lockfile landet.
+craft-mcp-server = { git = "https://github.com/storytold/craft-libs", rev = "82ae5969349f2f70175011e01983eea32e4ae905" }

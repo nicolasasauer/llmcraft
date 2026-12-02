@@ -14,6 +14,7 @@ llmc-gguf = { path = "crates/llmc-gguf" }
 llmc-hw = { path = "crates/llmc-hw" }
 llmc-hub = { path = "crates/llmc-hub" }
 llmc-engine = { path = "crates/llmc-engine" }
+llmc-commands = { path = "crates/llmc-commands" }
 
 anyhow = "1"
 thiserror = "2"
@@ -23,6 +24,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "ti
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 futures-util = "0.3"
 async-trait = "0.1"
+tokio-util = "0.7"
 sha2 = "0.10"
 dirs = "6"
 clap = { version = "4", features = ["derive", "env"] }

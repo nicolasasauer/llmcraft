@@ -1,4 +1,5 @@
-//! `serve`: OpenAI-kompatibler API-Server (`/v1/models`, `/v1/chat/completions`).
+//! `serve`: OpenAI-kompatibler API-Server (`/v1/models`, `/v1/chat/completions`,
+//! `/v1/embeddings`).
 //!
 //! Damit nutzen die anderen Crafts und fremde Werkzeuge (Continue, Aider,
 //! Open WebUI …) die lokale KI, ohne dass Ollama oder LM Studio laufen müssen.
@@ -13,6 +14,9 @@
 //!   `response_format` außer Text). `stop` wird unterstützt. Reine
 //!   Feineinstellungen und unbekannte Zusatzfelder werden toleriert.
 //! * Denkschritte kommen getrennt als `reasoning_content`.
+//! * `/v1/embeddings` nimmt `input` als Text oder Liste von Texten und liefert
+//!   `float` oder `base64` (f32, Little Endian). Token-Listen als `input` und
+//!   `dimensions` werden mit `400` abgelehnt.
 //! * Trennt der Client die Verbindung, endet die Rechnung (mit und ohne Stream).
 
 use crate::ui;
@@ -20,7 +24,7 @@ use anyhow::{bail, Context, Result};
 use clap::Args;
 use futures_util::StreamExt;
 use llmc_core::{ChatMessage, ChatRequest, Event, LoadOptions, Role, Sampling};
-use llmc_engine::Engine;
+use llmc_engine::{EmbedError, EmbedRequest, Embeddings, Engine};
 use serde_json::{json, Value};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -95,7 +99,10 @@ pub async fn run(args: ServeArgs, json_out: bool) -> Result<i32> {
         println!("{}", json!({"listening": format!("http://{addr}/v1")}));
     } else {
         eprintln!("{} http://{addr}/v1", ui::green("LLM Craft API läuft auf"));
-        eprintln!("{}", ui::dim("OpenAI-kompatibel: GET /v1/models, POST /v1/chat/completions · Strg+C beendet"));
+        eprintln!(
+            "{}",
+            ui::dim("OpenAI-kompatibel: GET /v1/models, POST /v1/chat/completions, POST /v1/embeddings · Strg+C beendet")
+        );
     }
     loop {
         tokio::select! {
@@ -230,7 +237,8 @@ async fn handle(mut s: TcpStream, state: Arc<State>) -> Result<()> {
             respond(&mut s, 200, &json!({"object": "list", "data": data})).await
         }
         ("POST", "/v1/chat/completions") => chat(&mut s, &state, &req.body).await,
-        (_, "/v1/models" | "/v1/chat/completions") => respond(&mut s, 405, &error("Methode nicht erlaubt", "invalid_request_error")).await,
+        ("POST", "/v1/embeddings") => embeddings(&mut s, &state, &req.body).await,
+        (_, "/v1/models" | "/v1/chat/completions" | "/v1/embeddings") => respond(&mut s, 405, &error("Methode nicht erlaubt", "invalid_request_error")).await,
         _ => respond(&mut s, 404, &error(format!("unbekannter Pfad {path}"), "invalid_request_error")).await,
     }
 }
@@ -426,6 +434,98 @@ async fn chat(s: &mut TcpStream, state: &State, body: &[u8]) -> Result<()> {
     respond(s, 500, &error("Antwortstrom endete ohne Abschluss", "server_error")).await
 }
 
+/// Ausgabeformat der Vektoren.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Encoding {
+    Float,
+    /// f32 Little Endian, Base64 (wie bei OpenAI).
+    Base64,
+}
+
+/// Liest eine Embedding-Anfrage. `Err` ist eine Begründung für `400`.
+fn parse_embeddings(body: &[u8], ctx: Option<u32>) -> Result<(String, EmbedRequest, Encoding), String> {
+    let v: Value = serde_json::from_slice(body).map_err(|e| format!("kein gültiges JSON: {e}"))?;
+    let model = v["model"].as_str().ok_or("model fehlt")?.to_string();
+    let not_text = "input muss Text oder eine Liste von Texten sein; Token-Listen werden nicht unterstützt";
+    let input: Vec<String> = match &v["input"] {
+        Value::Null => return Err("input fehlt".into()),
+        Value::String(s) => vec![s.clone()],
+        Value::Array(a) => a.iter().map(|x| x.as_str().map(str::to_string).ok_or(not_text)).collect::<Result<_, _>>()?,
+        _ => return Err(not_text.into()),
+    };
+    if input.is_empty() {
+        return Err("input ist leer".into());
+    }
+    if input.iter().any(String::is_empty) {
+        return Err("input enthält einen leeren Text".into());
+    }
+    if input.len() > llmc_engine::MAX_EMBED_INPUTS {
+        return Err(format!("höchstens {} Texte je Anfrage", llmc_engine::MAX_EMBED_INPUTS));
+    }
+    let encoding = match v["encoding_format"].as_str() {
+        None | Some("float") => Encoding::Float,
+        Some("base64") => Encoding::Base64,
+        Some(other) => return Err(format!("encoding_format {other:?} wird nicht unterstützt (float oder base64)")),
+    };
+    if !v["encoding_format"].is_null() && !v["encoding_format"].is_string() {
+        return Err("encoding_format muss Text sein".into());
+    }
+    // Würde das Ergebnis ändern (gekürzte Vektoren): lieber ablehnen.
+    if !v["dimensions"].is_null() {
+        return Err("dimensions wird nicht unterstützt; die Breite gibt das Modell vor".into());
+    }
+    let req = EmbedRequest { model: String::new(), input, load: LoadOptions { context_length: ctx, ..Default::default() } };
+    Ok((model, req, encoding))
+}
+
+/// Base64 (Standardalphabet, mit Auffüllung).
+fn base64(bytes: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for c in bytes.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if c.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if c.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+/// Antwort im OpenAI-Format.
+fn embeddings_body(model: &str, e: &Embeddings, encoding: Encoding) -> Value {
+    let data: Vec<Value> = e
+        .vectors
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let embedding = match encoding {
+                Encoding::Float => json!(v),
+                Encoding::Base64 => json!(base64(&v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())),
+            };
+            json!({"object": "embedding", "index": i, "embedding": embedding})
+        })
+        .collect();
+    let p = e.metrics.prompt_tokens.get().copied().unwrap_or(0);
+    json!({"object": "list", "data": data, "model": model, "usage": {"prompt_tokens": p, "total_tokens": p}})
+}
+
+async fn embeddings(s: &mut TcpStream, state: &State, body: &[u8]) -> Result<()> {
+    let (name, req, encoding) = match parse_embeddings(body, state.ctx) {
+        Ok(x) => x,
+        Err(e) => return respond(s, 400, &error(e, "invalid_request_error")).await,
+    };
+    let model = match state.engine.resolve(&name).await {
+        Ok(m) => m,
+        Err(e) => return respond(s, 404, &error(e, "model_not_found")).await,
+    };
+    match state.engine.embed(&model, req).await {
+        Ok(e) => respond(s, 200, &embeddings_body(&model.full_name(), &e, encoding)).await,
+        Err(EmbedError::Unsupported(m)) => respond(s, 400, &error(m, "invalid_request_error")).await,
+        Err(EmbedError::Failed(m)) => respond(s, 500, &error(m, "server_error")).await,
+    }
+}
+
 async fn sse(s: &mut TcpStream, v: &Value) -> Result<()> {
     s.write_all(format!("data: {v}\n\n").as_bytes()).await?;
     s.flush().await?;
@@ -434,7 +534,9 @@ async fn sse(s: &mut TcpStream, v: &Value) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_local_host, parse_chat, same_token};
+    use super::{base64, embeddings_body, is_local_host, parse_chat, parse_embeddings, same_token, Encoding};
+    use llmc_core::Fact;
+    use llmc_engine::{EmbedMetrics, Embeddings};
 
     #[test]
     fn host_header_must_be_local() {
@@ -463,6 +565,59 @@ mod tests {
         assert_eq!(r.sampling.stop, vec!["a".to_string(), "b".to_string()]);
         assert!(parse_chat(base(r#","stop":[1]"#).as_bytes(), None).is_err());
         assert!(parse_chat(base(r#","response_format":{"type":"json_object"}"#).as_bytes(), None).unwrap_err().contains("json_object"));
+    }
+
+    #[test]
+    fn embedding_requests() {
+        let (m, r, enc) = parse_embeddings(br#"{"model":"llmcraft/e","input":"Hallo"}"#, Some(2048)).unwrap();
+        assert_eq!((m.as_str(), r.input.clone(), enc), ("llmcraft/e", vec!["Hallo".to_string()], Encoding::Float));
+        assert_eq!(r.load.context_length, Some(2048));
+        let (_, r, enc) =
+            parse_embeddings(br#"{"model":"m","input":["a","b"],"encoding_format":"base64","user":"x"}"#, None).unwrap();
+        assert_eq!((r.input.len(), enc), (2, Encoding::Base64));
+        for (body, why) in [
+            (r#"{"input":"a"}"#, "model fehlt"),
+            (r#"{"model":"m"}"#, "input fehlt"),
+            (r#"{"model":"m","input":[]}"#, "leer"),
+            (r#"{"model":"m","input":["a",""]}"#, "leeren Text"),
+            (r#"{"model":"m","input":[1,2,3]}"#, "Token-Listen"),
+            (r#"{"model":"m","input":[[1,2]]}"#, "Token-Listen"),
+            (r#"{"model":"m","input":"a","encoding_format":"int8"}"#, "int8"),
+            (r#"{"model":"m","input":"a","dimensions":64}"#, "dimensions"),
+        ] {
+            let e = parse_embeddings(body.as_bytes(), None).unwrap_err();
+            assert!(e.contains(why), "{body}: {e}");
+        }
+    }
+
+    #[test]
+    fn embedding_response_format() {
+        let mut metrics = EmbedMetrics::unknown("x");
+        metrics.prompt_tokens = Fact::known(7);
+        let e = Embeddings { vectors: vec![vec![1.0, 0.0], vec![0.6, 0.8]], dimensions: 2, metrics, notes: vec![] };
+        let v = embeddings_body("llmcraft/e", &e, Encoding::Float);
+        assert_eq!(v["object"], "list");
+        assert_eq!(v["model"], "llmcraft/e");
+        assert_eq!(v["data"][1]["object"], "embedding");
+        assert_eq!(v["data"][1]["index"], 1);
+        assert_eq!(v["data"][1]["embedding"][1].as_f64().unwrap() as f32, 0.8);
+        assert_eq!(v["usage"], serde_json::json!({"prompt_tokens": 7, "total_tokens": 7}));
+        // base64: f32 Little Endian; 1.0 = 00 00 80 3F, 0.0 = 00 00 00 00.
+        let b = embeddings_body("m", &e, Encoding::Base64);
+        assert_eq!(b["data"][0]["embedding"], "AACAPwAAAAA=");
+        // Ohne bekannte Tokenzahl: 0 statt einer erfundenen Zahl im Pflichtfeld.
+        let e2 = Embeddings { metrics: EmbedMetrics::unknown("x"), ..e };
+        assert_eq!(embeddings_body("m", &e2, Encoding::Float)["usage"]["prompt_tokens"], 0);
+    }
+
+    #[test]
+    fn base64_matches_the_standard() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foo"), "Zm9v");
+        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+        assert_eq!(base64(&[0xff, 0xfe, 0xfd]), "//79");
     }
 
     #[test]

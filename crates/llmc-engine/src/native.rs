@@ -6,7 +6,7 @@
 //! sodass nur die neue Nachricht gerechnet werden muss.
 
 use crate::local::local_models;
-use crate::{Backend, BackendHealth, ModelEntry, ModelState, DEFAULT_CONTEXT};
+use crate::{Backend, BackendHealth, EmbedError, EmbedMetrics, EmbedRequest, Embeddings, ModelEntry, ModelState, DEFAULT_CONTEXT};
 use async_trait::async_trait;
 use llmc_core::{ChatRequest, Event, Fact, GpuMode, Metrics, Phase, Role};
 use llmc_infer::{GenEvent, GenerateParams, Msg, SamplerConfig, Session};
@@ -126,6 +126,38 @@ impl Backend for Native {
         }
     }
 
+    async fn embed(&self, req: EmbedRequest) -> Result<Embeddings, EmbedError> {
+        let start = Instant::now();
+        let path = self
+            .models()
+            .await?
+            .into_iter()
+            .find(|m| m.id.eq_ignore_ascii_case(&req.model))
+            .and_then(|e| e.path)
+            .ok_or_else(|| format!("keine lokale GGUF-Datei {:?}", req.model))?;
+        // Vor dem Laden prüfen: Ein Chat-Modell oder ein Encoder soll nicht
+        // erst Gigabytes laden, nur um dann abgelehnt zu werden.
+        let p2 = path.clone();
+        let header = tokio::task::spawn_blocking(move || llmc_gguf::read_header_from_file(&p2))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        llmc_infer::embed::pooling_from_header(&header).map_err(EmbedError::Unsupported)?;
+        llmc_infer::check_support(&header).map_err(EmbedError::Unsupported)?;
+
+        let (loaded, status, cancel) = (self.loaded.clone(), self.status.clone(), self.cancel.clone());
+        let result = tokio::task::spawn_blocking(move || embed_blocking(&loaded, &status, &cancel, path, req, start)).await;
+        match result {
+            Ok(r) => r,
+            Err(e) => {
+                *lock_loaded(&self.loaded) = None;
+                *self.status.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                Err(format!("Engine abgestürzt, Modell wurde entladen: {e}").into())
+            }
+        }
+    }
+
     async fn shutdown(&self) {
         // Eine laufende Antwort beenden, dann erst das Modell freigeben;
         // sonst wartete das Beenden auf das Ende der Antwort.
@@ -138,6 +170,77 @@ impl Backend for Native {
         })
         .await;
     }
+}
+
+/// Embeddings im Blocking-Thread: laden (falls nötig), dann Text für Text rechnen.
+fn embed_blocking(
+    loaded: &Mutex<Option<Loaded>>,
+    status: &Mutex<Option<(PathBuf, usize)>>,
+    cancel: &AtomicBool,
+    path: PathBuf,
+    req: EmbedRequest,
+    start: Instant,
+) -> Result<Embeddings, EmbedError> {
+    let mut notes = Vec::new();
+    if req.load.gpu == GpuMode::Max {
+        notes.push("GPU: die eigene Engine rechnet derzeit auf der CPU".to_string());
+    }
+    let mut guard = lock_loaded(loaded);
+    if cancel.load(Ordering::SeqCst) {
+        return Err("abgebrochen: LLM Craft wird beendet".into());
+    }
+    // Ein schon geladenes Modell wird wiederverwendet, solange keine andere
+    // Kontextlänge verlangt ist.
+    let ctx = req.load.context_length.map(|c| c as usize);
+    let reuse = matches!(guard.as_ref(), Some(l) if l.path == path && ctx.is_none_or(|c| c == l.requested_ctx));
+    let load_start = Instant::now();
+    if !reuse {
+        let ctx = ctx.unwrap_or(DEFAULT_CONTEXT as usize);
+        if ctx == 0 {
+            return Err("Kontextlänge 0 ist nicht möglich".into());
+        }
+        *guard = None;
+        *status.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let session = Session::load(&path, ctx)?;
+        if session.context() < ctx {
+            notes.push(format!("Kontext auf {} Tokens begrenzt (Trainingslänge des Modells)", session.context()));
+        }
+        *status.lock().unwrap_or_else(|e| e.into_inner()) = Some((path.clone(), session.context()));
+        *guard = Some(Loaded { path: path.clone(), requested_ctx: ctx, session });
+    }
+    let load_ms = load_start.elapsed().as_secs_f64() * 1000.0;
+    let session = &guard.as_ref().expect("eben geladen").session;
+    let pooling = session.pooling().map_err(EmbedError::Unsupported)?;
+
+    let compute = Instant::now();
+    let mut vectors = Vec::with_capacity(req.input.len());
+    let mut tokens = 0u64;
+    for (i, text) in req.input.iter().enumerate() {
+        if cancel.load(Ordering::SeqCst) {
+            return Err("abgebrochen: LLM Craft wird beendet".into());
+        }
+        // Fehler eines Textes (zu lang, leer) liegen an der Anfrage.
+        let e = session
+            .embed(text)
+            .map_err(|e| EmbedError::Unsupported(if req.input.len() > 1 { format!("Text {}: {e}", i + 1) } else { e }))?;
+        tokens += e.tokens as u64;
+        vectors.push(e.vector);
+    }
+    let compute_ms = compute.elapsed().as_secs_f64() * 1000.0;
+
+    let mut m = EmbedMetrics::unknown("nicht gemessen");
+    m.total_ms = Fact::known(start.elapsed().as_secs_f64() * 1000.0);
+    m.load_ms = if reuse { Fact::known_with_note(0.0, "war schon geladen") } else { Fact::known(load_ms) };
+    m.prompt_tokens = Fact::known(tokens);
+    m.tokens_per_second = if compute_ms > 0.0 {
+        Fact::known(tokens as f64 / (compute_ms / 1000.0))
+    } else {
+        Fact::unknown("zu schnell zum Messen")
+    };
+    m.pooling = Fact::known_with_note(pooling.as_str().to_string(), "laut GGUF-Kopf");
+    m.normalized = Fact::known_with_note(true, "L2-normiert");
+    let dimensions = vectors.first().map(Vec::len).unwrap_or(0);
+    Ok(Embeddings { vectors, dimensions, metrics: m, notes })
 }
 
 /// Läuft in einem Blocking-Thread: laden (falls nötig), Prompt rechnen, Tokens senden.

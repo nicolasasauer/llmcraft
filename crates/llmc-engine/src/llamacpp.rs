@@ -8,7 +8,7 @@
 
 use crate::sse::{base_metrics, pump_openai};
 use crate::local::local_models;
-use crate::{http, Backend, BackendHealth, ModelEntry, ModelState, DEFAULT_CONTEXT};
+use crate::{http, Backend, BackendHealth, EmbedError, EmbedMetrics, EmbedRequest, Embeddings, ModelEntry, ModelState, DEFAULT_CONTEXT};
 use async_trait::async_trait;
 use llmc_core::{paths, ChatRequest, Event, Fact, GpuMode, Phase, Role};
 use serde_json::{json, Value};
@@ -27,6 +27,8 @@ struct Running {
     path: PathBuf,
     ctx: u32,
     gpu: GpuMode,
+    /// Im Embedding-Modus gestartet (`--embeddings`).
+    embedding: bool,
     port: u16,
     child: Child,
 }
@@ -48,11 +50,20 @@ impl LlamaCpp {
         self.binary.as_deref()
     }
 
-    async fn ensure_server(&self, path: &Path, ctx: u32, gpu: GpuMode, tx: &mpsc::Sender<Event>) -> Result<u16, String> {
+    /// Startet (oder behält) einen Server für diese Datei. `embedding` startet
+    /// ihn mit `--embeddings`; Pooling kommt dann aus dem GGUF-Kopf.
+    async fn ensure_server(
+        &self,
+        path: &Path,
+        ctx: u32,
+        gpu: GpuMode,
+        embedding: bool,
+        tx: &mpsc::Sender<Event>,
+    ) -> Result<u16, String> {
         let mut guard = self.running.lock().await;
         if let Some(r) = guard.as_mut() {
             let alive = matches!(r.child.try_wait(), Ok(None));
-            if alive && r.path == path && r.ctx == ctx && r.gpu == gpu {
+            if alive && r.path == path && r.ctx == ctx && r.gpu == gpu && r.embedding == embedding {
                 return Ok(r.port);
             }
             let _ = r.child.kill().await;
@@ -72,6 +83,11 @@ impl LlamaCpp {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        if embedding {
+            // Ein Text muss in einem Schritt durchs Modell (bei Encodern Pflicht):
+            // Stapelgrößen auf die Kontextlänge.
+            cmd.args(["--embeddings", "-b", &ctx.to_string(), "-ub", &ctx.to_string()]);
+        }
         match gpu {
             GpuMode::Auto => {}
             GpuMode::Max => {
@@ -119,7 +135,7 @@ impl LlamaCpp {
                 _ => tokio::time::sleep(Duration::from_millis(250)).await,
             }
         }
-        *guard = Some(Running { path: path.to_path_buf(), ctx, gpu, port, child });
+        *guard = Some(Running { path: path.to_path_buf(), ctx, gpu, embedding, port, child });
         Ok(port)
     }
 }
@@ -234,7 +250,7 @@ impl Backend for LlamaCpp {
             return;
         };
         let ctx = req.load.context_length.unwrap_or(DEFAULT_CONTEXT);
-        let port = match self.ensure_server(&path, ctx, req.load.gpu, &tx).await {
+        let port = match self.ensure_server(&path, ctx, req.load.gpu, false, &tx).await {
             Ok(p) => p,
             Err(e) => {
                 let _ = tx.send(Event::Error { message: e }).await;
@@ -319,6 +335,63 @@ impl Backend for LlamaCpp {
                 let _ = tx.send(Event::Error { message: e }).await;
             }
         }
+    }
+
+    async fn embed(&self, req: EmbedRequest) -> Result<Embeddings, EmbedError> {
+        let start = Instant::now();
+        let entry = self
+            .models()
+            .await?
+            .into_iter()
+            .find(|m| m.id.eq_ignore_ascii_case(&req.model))
+            .ok_or_else(|| format!("keine lokale GGUF-Datei {:?}", req.model))?;
+        let path = entry.path.ok_or_else(|| format!("keine lokale GGUF-Datei {:?}", req.model))?;
+        // Nur Embedding-Modelle: Bei einem Chat-Modell hat die Datei kein
+        // Pooling, und llama-server lieferte Vektoren je Token statt je Text.
+        if entry.embedding.get() != Some(&true) {
+            return Err(EmbedError::Unsupported(format!(
+                "{} ist laut GGUF-Kopf kein Embedding-Modell (kein pooling_type, keine Encoder-Architektur)",
+                req.model
+            )));
+        }
+        let ctx = req.load.context_length.unwrap_or(DEFAULT_CONTEXT);
+        // Statusmeldungen gibt es bei Embeddings nicht; der Kanal nimmt sie nur auf.
+        let (tx, _rx) = mpsc::channel(16);
+        let reused = self
+            .running
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|r| r.path == path && r.ctx == ctx && r.gpu == req.load.gpu && r.embedding);
+        let port = self.ensure_server(&path, ctx, req.load.gpu, true, &tx).await?;
+        let load_ms = crate::ms_since(start);
+        let compute = Instant::now();
+        let resp = self
+            .http
+            .post(format!("http://127.0.0.1:{port}/v1/embeddings"))
+            .json(&json!({"input": req.input, "encoding_format": "float"}))
+            .send()
+            .await
+            .map_err(|e| format!("llama-server nicht erreichbar: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(crate::http_embed_error(status, format!("llama-server: HTTP {status}: {text}")));
+        }
+        let v: Value = resp.json().await.map_err(|e| format!("llama-server: Antwort nicht lesbar: {e}"))?;
+        let (vectors, tokens) = crate::parse_openai_embeddings(&v, "llama-server")?;
+        let compute_ms = crate::ms_since(compute);
+        let mut m = EmbedMetrics::unknown("llama-server meldet das nicht");
+        m.total_ms = Fact::known(crate::ms_since(start));
+        m.load_ms = if reused { Fact::known_with_note(0.0, "war schon geladen") } else { Fact::known(load_ms) };
+        m.prompt_tokens = Fact::from_option(tokens, "llama-server nennt die Tokenzahl nicht");
+        m.tokens_per_second = match tokens {
+            Some(n) if compute_ms > 0.0 => Fact::known_with_note(n as f64 / (compute_ms / 1000.0), "gemessen am Client"),
+            _ => Fact::unknown("nicht messbar"),
+        };
+        m.pooling = Fact::unsupported("llama-server nimmt das Pooling aus dem GGUF-Kopf und nennt es nicht");
+        let dimensions = vectors.first().map(Vec::len).unwrap_or(0);
+        Ok(Embeddings { vectors, dimensions, metrics: m, notes: Vec::new() })
     }
 
     async fn shutdown(&self) {

@@ -22,7 +22,16 @@ pub async fn run(backend: Option<String>, json: bool) -> Result<i32> {
         .map(|m| {
             vec![
                 m.full_name(),
-                if m.state == ModelState::Loaded { ui::green("geladen") } else { String::new() },
+                {
+                    let mut tags = Vec::new();
+                    if m.state == ModelState::Loaded {
+                        tags.push(ui::green("geladen"));
+                    }
+                    if m.embedding.get() == Some(&true) {
+                        tags.push(ui::dim("Embedding"));
+                    }
+                    tags.join(" ")
+                },
                 m.parameter_size.show(|s| s.clone()),
                 m.quantization.show(|s| s.clone()),
                 m.disk_bytes.show(|b| human_bytes(*b)),

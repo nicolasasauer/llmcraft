@@ -59,6 +59,25 @@ llmcraft-cli install-shortcut
 
 Bei `run` geht die Antwort nach stdout. Phasen, Denkschritte und Messwerte gehen nach stderr, damit sich die Antwort sauber weiterleiten lässt.
 
+## MCP-Server
+
+`llmcraft-mcp` macht LLM Craft für Agents steuerbar, in derselben Form wie die anderen Crafts der ArtCraft-Suite (Protokoll über `craft-mcp-server` aus den craft-libs). Er spricht MCP über stdio:
+
+| Werkzeug | Zweck |
+|---|---|
+| `list_commands` | alle Befehle mit Parameter-Schema und Wirkung (`read`, `network`, `load`, `files`) |
+| `run_command` | einen Befehl ausführen |
+| `batch` | mehrere Befehle nacheinander, Halt beim ersten Fehler |
+| `chat` | ein lokales Modell antworten lassen (Kurzform für `chat.send`) |
+
+Befehle bisher: `app.links`, `app.doctor`, `models.list`, `hub.search`, `chat.send`. Sie liegen im Crate `llmc-commands` und lassen sich auch direkt aus Rust aufrufen (typisierte Funktionen wie `llmc_commands::chat`).
+
+Einbinden, z. B. in Claude Code:
+
+```powershell
+claude mcp add llmcraft -- C:\Pfad\zu\llmcraft-mcp.exe
+```
+
 ## Backends
 
 | Backend | Modelle | Voraussetzung |
@@ -91,6 +110,8 @@ llama.cpp läuft im MVP als Unterprozess (`llama-server`) und ist noch nicht ein
 | `llmc-hw` | GPU (Windows: DXGI + Leistungsindikatoren; Linux: nvidia-smi, sysfs), RAM, Speicherschätzung |
 | `llmc-hub` | Hugging Face: Suche, Dateiliste, Kopf per Range, fortsetzbarer Download |
 | `llmc-engine` | Backends `llamacpp`, `ollama`, `lmstudio` hinter einem Trait, Herzschlag bei Stille |
+| `llmc-commands` | Befehlsregister: jede Aktion ist ein Befehl (typisiert und als JSON) |
+| `llmc-mcp` | `llmcraft-mcp`, MCP-Server über stdio |
 | `llmc-cli` | `llmcraft-cli` |
 | `llmc-app` | `llmcraft`, die Desktop-App auf dem Craft-Framework |
 

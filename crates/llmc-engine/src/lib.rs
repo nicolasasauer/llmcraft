@@ -1,0 +1,223 @@
+//! Inferenz-Backends hinter einer Schnittstelle.
+//!
+//! * `llamacpp`: eigene GGUF-Dateien, ausgeführt mit `llama-server` als
+//!   Unterprozess (gekapselt; später austauschbar gegen eingebundenes llama.cpp)
+//! * `ollama`, `lmstudio`: schon laufende Server als Adapter, damit man umsteigen
+//!   kann, ohne Modelle neu herunterzuladen
+//!
+//! Modellnamen tragen das Backend als Präfix (`ollama/qwen3:8b`), weil zwei
+//! Backends dieselbe ID haben können. Ohne Präfix wird aufgelöst, solange der
+//! Name eindeutig ist.
+
+mod llamacpp;
+mod lmstudio;
+mod ollama;
+mod sse;
+
+pub use llamacpp::{gguf_total_size, local_models, LlamaCpp, DEFAULT_CONTEXT};
+pub use lmstudio::LmStudio;
+pub use ollama::Ollama;
+
+use async_trait::async_trait;
+use llmc_core::{ChatRequest, Event, Fact};
+use serde::Serialize;
+use std::path::PathBuf;
+use std::time::Duration;
+use tokio::sync::mpsc;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BackendHealth {
+    pub backend: &'static str,
+    pub reachable: bool,
+    pub version: Option<String>,
+    /// Grund, wenn nicht erreichbar, oder ein Hinweis.
+    pub message: Option<String>,
+    /// Was man tun kann, damit es läuft.
+    pub hint: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelState {
+    Loaded,
+    NotLoaded,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ModelEntry {
+    pub backend: &'static str,
+    /// ID innerhalb des Backends.
+    pub id: String,
+    pub state: ModelState,
+    pub architecture: Fact<String>,
+    pub parameter_size: Fact<String>,
+    pub quantization: Fact<String>,
+    pub disk_bytes: Fact<u64>,
+    /// Bei geladenen Modellen: belegter Grafikspeicher.
+    pub vram_bytes: Fact<u64>,
+    pub context_length: Fact<u64>,
+    pub thinking: Fact<bool>,
+    pub tools: Fact<bool>,
+    /// Pfad der GGUF-Datei, wenn bekannt.
+    pub path: Option<PathBuf>,
+}
+
+impl ModelEntry {
+    pub fn full_name(&self) -> String {
+        format!("{}/{}", self.backend, self.id)
+    }
+}
+
+#[async_trait]
+pub trait Backend: Send + Sync {
+    fn id(&self) -> &'static str;
+    async fn health(&self) -> BackendHealth;
+    async fn models(&self) -> Result<Vec<ModelEntry>, String>;
+    /// Schickt Ereignisse in `tx`, endet mit `Done` oder `Error`.
+    async fn chat(&self, req: ChatRequest, tx: mpsc::Sender<Event>);
+    /// Gibt Ressourcen frei (z. B. beendet einen gestarteten Server).
+    async fn shutdown(&self) {}
+}
+
+pub struct Engine {
+    backends: Vec<Box<dyn Backend>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ListResult {
+    pub models: Vec<ModelEntry>,
+    /// Ein ausgefallenes Backend blockiert die Liste nicht.
+    pub errors: Vec<(String, String)>,
+}
+
+impl Engine {
+    pub fn with_defaults() -> Self {
+        Self {
+            backends: vec![Box::new(LlamaCpp::from_env()), Box::new(Ollama::from_env()), Box::new(LmStudio::from_env())],
+        }
+    }
+
+    pub fn backends(&self) -> impl Iterator<Item = &dyn Backend> {
+        self.backends.iter().map(|b| b.as_ref())
+    }
+
+    pub async fn health(&self) -> Vec<BackendHealth> {
+        futures_util::future::join_all(self.backends.iter().map(|b| b.health())).await
+    }
+
+    pub async fn list(&self) -> ListResult {
+        let results = futures_util::future::join_all(self.backends.iter().map(|b| b.models())).await;
+        let mut models = Vec::new();
+        let mut errors = Vec::new();
+        for (b, r) in self.backends.iter().zip(results) {
+            match r {
+                Ok(m) => models.extend(m),
+                Err(e) => errors.push((b.id().to_string(), e)),
+            }
+        }
+        ListResult { models, errors }
+    }
+
+    /// Löst `backend/id` oder einen eindeutigen Namen ohne Präfix auf.
+    pub async fn resolve(&self, name: &str) -> Result<ModelEntry, String> {
+        llmc_core::validate_model_name(name)?;
+        let list = self.list().await;
+        if let Some((prefix, rest)) = name.split_once('/') {
+            if let Some(b) = self.backends.iter().find(|b| b.id() == prefix) {
+                return list
+                    .models
+                    .into_iter()
+                    .find(|m| m.backend == b.id() && m.id.eq_ignore_ascii_case(rest))
+                    .ok_or_else(|| {
+                        let err = list.errors.iter().find(|(id, _)| id == prefix).map(|(_, e)| format!(" ({e})"));
+                        format!("{prefix} kennt kein Modell {rest:?}{}", err.unwrap_or_default())
+                    });
+            }
+        }
+        let exact: Vec<&ModelEntry> = list.models.iter().filter(|m| m.id.eq_ignore_ascii_case(name)).collect();
+        let candidates = if exact.is_empty() {
+            let needle = name.to_ascii_lowercase();
+            list.models.iter().filter(|m| m.id.to_ascii_lowercase().contains(&needle)).collect()
+        } else {
+            exact
+        };
+        match candidates.as_slice() {
+            [one] => Ok((*one).clone()),
+            [] => Err(format!("kein Modell passt zu {name:?} – `llmcraft-cli models` zeigt alle")),
+            many => Err(format!(
+                "{name:?} ist mehrdeutig: {}",
+                many.iter().map(|m| m.full_name()).collect::<Vec<_>>().join(", ")
+            )),
+        }
+    }
+
+    fn backend(&self, id: &str) -> Option<&dyn Backend> {
+        self.backends.iter().find(|b| b.id() == id).map(|b| b.as_ref())
+    }
+
+    /// Startet eine Antwort. Bei 10 s Stille kommt ein `Heartbeat`.
+    pub fn chat<'a>(&'a self, model: &ModelEntry, req: ChatRequest) -> impl futures_util::Stream<Item = Event> + 'a {
+        let backend = self.backend(model.backend);
+        let (tx, mut rx) = mpsc::channel::<Event>(256);
+        let (out_tx, out_rx) = mpsc::channel::<Event>(256);
+        let fut = async move {
+            match backend {
+                Some(b) => {
+                    let _ = tx.send(Event::status(llmc_core::Phase::Queued)).await;
+                    b.chat(req, tx).await
+                }
+                None => {
+                    let _ = tx.send(Event::Error { message: "unbekanntes Backend".into() }).await;
+                }
+            }
+        };
+        let pump = async move {
+            loop {
+                match tokio::time::timeout(Duration::from_secs(10), rx.recv()).await {
+                    Ok(Some(ev)) => {
+                        let end = matches!(ev, Event::Done { .. } | Event::Error { .. });
+                        if out_tx.send(ev).await.is_err() || end {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        if out_tx.send(Event::Heartbeat).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        };
+        let driver = async move {
+            futures_util::join!(fut, pump);
+        };
+        // Treiber und Ausgabe zu einem Strom verbinden.
+        futures_util::stream::select(
+            futures_util::stream::once(driver).filter_map(|_| async { None }),
+            tokio_stream_from(out_rx),
+        )
+    }
+
+    pub async fn shutdown(&self) {
+        futures_util::future::join_all(self.backends.iter().map(|b| b.shutdown())).await;
+    }
+}
+
+use futures_util::StreamExt;
+
+fn tokio_stream_from(rx: mpsc::Receiver<Event>) -> impl futures_util::Stream<Item = Event> {
+    futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|e| (e, rx)) })
+}
+
+pub(crate) fn http() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(3))
+        .build()
+        .expect("HTTP-Client")
+}
+
+/// Millisekunden seit `start`.
+pub(crate) fn ms_since(start: std::time::Instant) -> f64 {
+    start.elapsed().as_secs_f64() * 1000.0
+}

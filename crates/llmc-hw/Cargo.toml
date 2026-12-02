@@ -1,0 +1,19 @@
+[package]
+name = "llmc-hw"
+description = "Hardware erkennen (GPU, VRAM, RAM) und abschätzen, ob ein Modell passt"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+llmc-core.workspace = true
+llmc-gguf.workspace = true
+serde.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dxgi",
+    "Win32_System_Performance",
+    "Win32_System_SystemInformation",
+] }

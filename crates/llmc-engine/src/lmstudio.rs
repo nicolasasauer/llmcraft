@@ -1,0 +1,189 @@
+//! Adapter für einen laufenden LM-Studio-Server (REST-API v0).
+
+use crate::sse::{base_metrics, pump_openai};
+use crate::{http, Backend, BackendHealth, ModelEntry, ModelState};
+use async_trait::async_trait;
+use llmc_core::{ChatRequest, Event, Fact, GpuMode, Phase, Role};
+use serde_json::{json, Value};
+use std::time::Instant;
+use tokio::sync::mpsc;
+
+pub struct LmStudio {
+    base: String,
+    http: reqwest::Client,
+}
+
+impl LmStudio {
+    /// `LMSTUDIO_URL`, sonst `http://127.0.0.1:1234`.
+    pub fn from_env() -> Self {
+        let base = std::env::var("LMSTUDIO_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "http://127.0.0.1:1234".into());
+        Self { base: base.trim_end_matches('/').to_string(), http: http() }
+    }
+
+    async fn raw_models(&self) -> Result<Vec<Value>, String> {
+        let resp = self.http.get(format!("{}/api/v0/models", self.base)).send().await.map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("/api/v0/models: HTTP {}", resp.status()));
+        }
+        let v: Value = resp.json().await.map_err(|e| e.to_string())?;
+        Ok(v["data"].as_array().cloned().unwrap_or_default())
+    }
+}
+
+#[async_trait]
+impl Backend for LmStudio {
+    fn id(&self) -> &'static str {
+        "lmstudio"
+    }
+
+    async fn health(&self) -> BackendHealth {
+        match self.raw_models().await {
+            Ok(_) => BackendHealth {
+                backend: "lmstudio",
+                reachable: true,
+                version: None,
+                message: Some(self.base.clone()),
+                hint: None,
+            },
+            Err(e) => BackendHealth {
+                backend: "lmstudio",
+                reachable: false,
+                version: None,
+                message: Some(format!("{}: {e}", self.base)),
+                hint: Some("LM Studio starten und den Server aktivieren (`lms server start`)".into()),
+            },
+        }
+    }
+
+    async fn models(&self) -> Result<Vec<ModelEntry>, String> {
+        Ok(self
+            .raw_models()
+            .await?
+            .iter()
+            // Embedding-Modelle können nicht chatten.
+            .filter(|m| m["type"].as_str() != Some("embeddings"))
+            .filter_map(|m| {
+                let id = m["id"].as_str()?.to_string();
+                let s = |k: &str, what: &str| {
+                    Fact::from_option(m[k].as_str().map(str::to_owned), format!("LM Studio nennt {what} nicht"))
+                };
+                let caps: Option<Vec<&str>> = m["capabilities"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect());
+                Some(ModelEntry {
+                    backend: "lmstudio",
+                    state: if m["state"].as_str() == Some("loaded") { ModelState::Loaded } else { ModelState::NotLoaded },
+                    architecture: s("arch", "die Architektur"),
+                    parameter_size: Fact::unsupported("LM Studio nennt die Parameterzahl nicht"),
+                    quantization: s("quantization", "die Quantisierung"),
+                    disk_bytes: Fact::unsupported("LM Studio nennt die Dateigröße nicht"),
+                    vram_bytes: Fact::unsupported("LM Studio meldet die VRAM-Belegung nicht"),
+                    context_length: Fact::from_option(
+                        m["loaded_context_length"].as_u64().or(m["max_context_length"].as_u64()),
+                        "LM Studio nennt die Kontextlänge nicht",
+                    ),
+                    thinking: Fact::unsupported("LM Studio meldet die Fähigkeit nicht"),
+                    tools: match caps {
+                        Some(c) => Fact::known(c.contains(&"tool_use")),
+                        None => Fact::unsupported("LM Studio meldet keine Fähigkeiten"),
+                    },
+                    path: None,
+                    id,
+                })
+            })
+            .collect())
+    }
+
+    async fn chat(&self, req: ChatRequest, tx: mpsc::Sender<Event>) {
+        // Abgelehnt statt still ignoriert: LM Studio übernimmt Kontext und GPU
+        // nur beim Laden, nicht pro Anfrage.
+        if req.load.context_length.is_some() || req.load.gpu != GpuMode::Auto {
+            let _ = tx
+                .send(Event::Error {
+                    message: "LM Studio übernimmt Kontextlänge und GPU-Anteil nur beim Laden – \
+                              mit `lms load <modell> --context-length N` laden oder die Optionen weglassen"
+                        .into(),
+                })
+                .await;
+            return;
+        }
+        let start = Instant::now();
+        let loaded = self
+            .raw_models()
+            .await
+            .ok()
+            .and_then(|l| l.into_iter().find(|m| m["id"].as_str() == Some(&req.model)))
+            .is_some_and(|m| m["state"].as_str() == Some("loaded"));
+
+        let messages: Vec<Value> = req
+            .messages
+            .iter()
+            .map(|m| {
+                let role = match m.role {
+                    Role::System => "system",
+                    Role::User => "user",
+                    Role::Assistant => "assistant",
+                };
+                json!({"role": role, "content": m.content})
+            })
+            .collect();
+        let mut body = json!({"model": req.model, "messages": messages, "stream": true});
+        let s = &req.sampling;
+        if let Some(t) = s.temperature {
+            body["temperature"] = json!(t);
+        }
+        if let Some(p) = s.top_p {
+            body["top_p"] = json!(p);
+        }
+        if let Some(n) = s.max_tokens {
+            body["max_tokens"] = json!(n);
+        }
+        if let Some(seed) = s.seed {
+            body["seed"] = json!(seed);
+        }
+
+        let resp = match self.http.post(format!("{}/api/v0/chat/completions", self.base)).json(&body).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = tx.send(Event::Error { message: format!("LM Studio nicht erreichbar: {e}") }).await;
+                return;
+            }
+        };
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            let _ = tx.send(Event::Error { message: format!("LM Studio: HTTP {status}: {text}") }).await;
+            return;
+        }
+        let _ = tx.send(Event::status(Phase::Accepted)).await;
+        if loaded {
+            let _ = tx.send(Event::status(Phase::ProcessingPrompt)).await;
+        } else {
+            let _ = tx.send(Event::status_note(Phase::LoadingModel, "LM Studio lädt das Modell bei Bedarf")).await;
+        }
+
+        let mut first = None;
+        match pump_openai(resp, &tx, &mut first).await {
+            Ok(tail) => {
+                let mut m = base_metrics(start, first, &tail, "LM Studio");
+                if let Some(st) = &tail.extra {
+                    if let Some(tps) = st["tokens_per_second"].as_f64() {
+                        m.tokens_per_second = Fact::known(tps);
+                    }
+                    if let Some(ttft) = st["time_to_first_token"].as_f64() {
+                        m.time_to_first_token_ms = Fact::known(ttft * 1000.0);
+                    }
+                    if let Some(sr) = st["stop_reason"].as_str() {
+                        m.stop_reason = Fact::known(sr.to_string());
+                    }
+                }
+                m.load_ms = Fact::unsupported("LM Studio meldet die Ladezeit nicht");
+                let _ = tx.send(Event::Done { metrics: m }).await;
+            }
+            Err(e) => {
+                let _ = tx.send(Event::Error { message: e }).await;
+            }
+        }
+    }
+}

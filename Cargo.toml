@@ -1,0 +1,33 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+repository = "https://github.com/nicolasasauer/llm-craft"
+
+[workspace.dependencies]
+llmc-core = { path = "crates/llmc-core" }
+llmc-gguf = { path = "crates/llmc-gguf" }
+llmc-hw = { path = "crates/llmc-hw" }
+llmc-hub = { path = "crates/llmc-hub" }
+llmc-engine = { path = "crates/llmc-engine" }
+
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "time", "io-util", "io-std", "sync", "fs", "signal"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+futures-util = "0.3"
+async-trait = "0.1"
+sha2 = "0.10"
+dirs = "6"
+clap = { version = "4", features = ["derive", "env"] }
+indicatif = "0.17"
+
+[profile.release]
+lto = "thin"
+strip = true

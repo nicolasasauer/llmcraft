@@ -1,0 +1,11 @@
+[package]
+name = "llmc-gguf"
+description = "GGUF-Kopf lesen: Metadaten, Tensoren, abgeleitete Modellgrößen"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+llmc-core.workspace = true
+serde.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,25 @@
+[package]
+name = "llmc-cli"
+description = "llmcraft-cli: lokale Sprachmodelle finden, prüfen, laden und ausführen"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "llmcraft-cli"
+path = "src/main.rs"
+
+[dependencies]
+llmc-core.workspace = true
+llmc-gguf.workspace = true
+llmc-hw.workspace = true
+llmc-hub.workspace = true
+llmc-engine.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+futures-util.workspace = true
+reqwest.workspace = true
+clap.workspace = true
+indicatif.workspace = true

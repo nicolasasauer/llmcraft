@@ -1,0 +1,43 @@
+//! `models`: alle Modelle aller Backends in einer Liste.
+
+use crate::ui;
+use anyhow::Result;
+use llmc_core::human_bytes;
+use llmc_engine::{Engine, ModelState};
+
+pub async fn run(backend: Option<String>, json: bool) -> Result<i32> {
+    let engine = Engine::with_defaults();
+    let mut list = engine.list().await;
+    if let Some(b) = &backend {
+        list.models.retain(|m| m.backend == b);
+        list.errors.retain(|(id, _)| id == b);
+    }
+    if json {
+        ui::print_json(&list)?;
+        return Ok(0);
+    }
+    let rows: Vec<Vec<String>> = list
+        .models
+        .iter()
+        .map(|m| {
+            vec![
+                m.full_name(),
+                if m.state == ModelState::Loaded { ui::green("geladen") } else { String::new() },
+                m.parameter_size.show(|s| s.clone()),
+                m.quantization.show(|s| s.clone()),
+                m.disk_bytes.show(|b| human_bytes(*b)),
+                m.context_length.show(|c| c.to_string()),
+                m.architecture.show(|s| s.clone()),
+            ]
+        })
+        .collect();
+    if rows.is_empty() {
+        println!("Keine Modelle gefunden.");
+    } else {
+        ui::table(&["Modell", "", "Größe", "Quant", "Datei", "Kontext", "Architektur"], &rows);
+    }
+    for (b, e) in &list.errors {
+        println!("{}", ui::yellow(&format!("{b} nicht erreichbar: {e}")));
+    }
+    Ok(0)
+}

@@ -5,12 +5,18 @@
 //!
 //! Der Server bleibt für Folgefragen mit denselben Ladeoptionen am Leben und
 //! wird beim Beenden gestoppt.
+//!
+//! Bewusst genau **ein** `llama-server`: Dieses Backend ist für die GPU da,
+//! und zwei Server teilten sich den Grafikspeicher ohne voneinander zu
+//! wissen. Ein anderes Modell ersetzt das laufende. Vorwärmen und Entladen
+//! gehen, eine Haltedauer (`keep_alive`) und Anheften nicht: sie werden mit
+//! Grund abgelehnt. Mehrere Modelle gleichzeitig hält die eigene Engine.
 
 use crate::sse::{base_metrics, pump_openai};
 use crate::local::local_models;
-use crate::{http, Backend, BackendHealth, ModelEntry, ModelState, DEFAULT_CONTEXT};
+use crate::{http, Backend, BackendHealth, LoadReport, ModelEntry, ModelState, DEFAULT_CONTEXT};
 use async_trait::async_trait;
-use llmc_core::{paths, ChatRequest, Event, Fact, GpuMode, Phase, Role};
+use llmc_core::{paths, ChatRequest, Event, Fact, GpuMode, LoadOptions, Phase, Role};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -22,6 +28,10 @@ use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, Mutex};
 
 const LOAD_TIMEOUT: Duration = Duration::from_secs(600);
+
+const NO_KEEP_ALIVE: &str = "llamacpp hält genau einen llama-server ohne Haltedauer; keep_alive weglassen \
+                             oder die eigene Engine (llmcraft/…) nutzen";
+const NO_PIN: &str = "llamacpp hält genau einen llama-server; Anheften gibt es nur in der eigenen Engine (llmcraft/…)";
 
 struct Running {
     path: PathBuf,
@@ -214,14 +224,75 @@ impl Backend for LlamaCpp {
                 if m.path.as_deref() == Some(r.path.as_path()) {
                     m.state = ModelState::Loaded;
                     m.context_length = Fact::known(r.ctx as u64);
+                    m.keep_alive_remaining_s = Fact::unsupported("llama-server läuft, bis ein anderes Modell kommt oder LLM Craft endet");
                 }
             }
         }
         Ok(list)
     }
 
+    async fn load(&self, model: &str, opts: &LoadOptions, pin: bool) -> Result<LoadReport, String> {
+        opts.check()?;
+        if pin {
+            return Err(NO_PIN.into());
+        }
+        if opts.keep_alive.is_some() {
+            return Err(NO_KEEP_ALIVE.into());
+        }
+        let path = self
+            .models()
+            .await?
+            .into_iter()
+            .find(|m| m.id.eq_ignore_ascii_case(model))
+            .and_then(|m| m.path)
+            .ok_or_else(|| format!("keine lokale GGUF-Datei {model:?}"))?;
+        let ctx = opts.context_length.unwrap_or(DEFAULT_CONTEXT);
+        let was = self.running.lock().await.as_ref().is_some_and(|r| r.path == path && r.ctx == ctx && r.gpu == opts.gpu);
+        let start = Instant::now();
+        let (tx, mut rx) = mpsc::channel(64);
+        self.ensure_server(&path, ctx, opts.gpu, &tx).await?;
+        drop(tx);
+        let mut notes = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            if let Event::Status { note: Some(n), .. } = ev {
+                notes.push(n);
+            }
+        }
+        Ok(LoadReport {
+            load_ms: if was { Fact::known_with_note(0.0, "war schon geladen") } else { Fact::known(crate::ms_since(start)) },
+            context_length: Fact::known(ctx as u64),
+            notes,
+        })
+    }
+
+    async fn unload(&self, model: &str) -> Result<bool, String> {
+        let mut guard = self.running.lock().await;
+        let is_this = match guard.as_ref() {
+            Some(r) => r.path.file_stem().is_some_and(|s| {
+                let s = s.to_string_lossy();
+                s.eq_ignore_ascii_case(model) || s.to_ascii_lowercase().starts_with(&format!("{}-00001-of-", model.to_ascii_lowercase()))
+            }),
+            None => false,
+        };
+        if !is_this {
+            return Ok(false);
+        }
+        if let Some(mut r) = guard.take() {
+            let _ = r.child.kill().await;
+        }
+        Ok(true)
+    }
+
+    async fn set_pinned(&self, _model: &str, _pinned: bool) -> Result<(), String> {
+        Err(NO_PIN.into())
+    }
+
     async fn chat(&self, req: ChatRequest, tx: mpsc::Sender<Event>) {
         let start = Instant::now();
+        if req.load.keep_alive.is_some() {
+            let _ = tx.send(Event::Error { message: NO_KEEP_ALIVE.into() }).await;
+            return;
+        }
         let entry = match self.models().await {
             Ok(list) => list.into_iter().find(|m| m.id.eq_ignore_ascii_case(&req.model)),
             Err(e) => {

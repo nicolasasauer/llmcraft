@@ -96,7 +96,7 @@ Noch nicht dabei: Rechnen auf der GPU. Bis dahin kann ein vorhandener `llama-ser
 | `batch` | mehrere Befehle nacheinander, Halt beim ersten Fehler |
 | `chat` | ein lokales Modell antworten lassen (Kurzform für `chat.send`) |
 
-Befehle bisher: `app.links`, `app.doctor`, `models.list`, `hub.search`, `chat.send`. Sie liegen im Crate `llmc-commands` und lassen sich auch direkt aus Rust aufrufen (typisierte Funktionen wie `llmc_commands::chat`).
+Befehle bisher: `app.links`, `app.doctor`, `models.list`, `models.load`, `models.unload`, `models.pin`, `models.unpin`, `hub.search`, `chat.send`. Sie liegen im Crate `llmc-commands` und lassen sich auch direkt aus Rust aufrufen (typisierte Funktionen wie `llmc_commands::chat`).
 
 Einbinden, z. B. in Claude Code:
 
@@ -117,6 +117,24 @@ Modellnamen tragen das Backend als Präfix (`llmcraft/Qwen3-8B-Q4_K_M`, `ollama/
 
 Die fremden Backends sind reine Umstiegshilfen. Laufen sie nicht, erscheint das nur als Hinweis und blockiert nichts.
 
+## Mehrere Modelle gleichzeitig
+
+Die eigene Engine hält mehrere Modelle zugleich im Speicher, höchstens `LLMCRAFT_MAX_MODELS` (Vorgabe 3) und höchstens `LLMCRAFT_MODEL_MEMORY` GiB (Vorgabe: drei Viertel des Arbeitsspeichers; gezählt werden Dateigröße und KV-Cache). Ist kein Platz, wird das am längsten unbenutzte Modell entladen, das weder angeheftet ist noch gerade rechnet. Sind alle übrigen angeheftet, wird die Anfrage mit Grund abgelehnt.
+
+* **Warteschlange:** Anfragen an dasselbe Modell laufen nacheinander. Wer wartet, bekommt die Phase `queued` mit seinem Platz („Platz 2 in der Warteschlange dieses Modells“). Anfragen an verschiedene Modelle laufen parallel und teilen sich die Rechen-Threads; so muss eine kurze Frage an ein kleines Modell nicht auf eine lange Antwort eines großen warten.
+* **Haltedauer (`keep_alive`):** Sekunden, die ein Modell nach der letzten Anfrage geladen bleibt, höchstens ein Tag, Vorgabe 5 Minuten. `0` entlädt gleich nach der Antwort. Ohne Angabe behält ein geladenes Modell seine bisherige Haltedauer. Negative Werte („für immer“) werden abgelehnt, dafür gibt es das Anheften.
+* **Anheften:** Ein angeheftetes Modell wird weder verdrängt noch läuft es ab. `models.unload` entlädt es trotzdem.
+* **Vorwärmen:** `models.load` lädt ein Modell, ohne zu antworten, optional mit `keep_alive` und `pin: true`.
+
+`models.list` zeigt je geladenem Modell Kontext, Restlaufzeit (`keep_alive_remaining_s`) und ob es angeheftet ist. Das wirkt nur in einem Prozess, der weiterläuft (Desktop-App, `serve`, MCP-Server); ein einzelner CLI-Aufruf lädt und endet.
+
+| Backend | mehrere Modelle | `keep_alive` | Vorwärmen / Entladen | Anheften |
+|---|---|---|---|---|
+| `llmcraft` | ja | ja | ja | ja |
+| `llamacpp` | nein: bewusst ein `llama-server`, der den Grafikspeicher nicht mit einem zweiten teilen muss; ein anderes Modell ersetzt ihn | abgelehnt | ja | abgelehnt |
+| `ollama` | wie Ollama es hält | durchgereicht | ja (über `/api/generate`) | über `keep_alive: -1`; Lösen setzt 5 Minuten |
+| `lmstudio` | wie LM Studio es hält | abgelehnt | abgelehnt (`lms load` / `lms unload`) | abgelehnt |
+
 ## API-Server
 
 ```powershell
@@ -124,11 +142,11 @@ llmcraft-cli serve                       # http://127.0.0.1:11500/v1
 llmcraft-cli serve --host 0.0.0.0 --token geheim   # im Heimnetz, nur mit Token
 ```
 
-OpenAI-kompatibel: `GET /v1/models`, `POST /v1/chat/completions` mit und ohne Streaming. Denkschritte kommen getrennt als `reasoning_content`, `stream_options.include_usage` liefert die Tokenzahlen. `stop` wird unterstützt. Nicht unterstützte Parameter, die das Ergebnis ändern würden (`n > 1`, `tools`, `logprobs`, `response_format` außer Text, Bilder), werden mit `400` und Grund abgelehnt, unbekannte Zusatzfelder toleriert.
+OpenAI-kompatibel: `GET /v1/models`, `POST /v1/chat/completions` mit und ohne Streaming. Als Zusatzfeld nimmt `chat/completions` `keep_alive` an (Sekunden oder `30s`, `5m`, `2h`, wie bei Ollama). `/v1/models` nennt je Modell zusätzlich `state` (`loaded`/`not_loaded`), `context_length`, `pinned` und `keep_alive_remaining_s`. Denkschritte kommen getrennt als `reasoning_content`, `stream_options.include_usage` liefert die Tokenzahlen. `stop` wird unterstützt. Nicht unterstützte Parameter, die das Ergebnis ändern würden (`n > 1`, `tools`, `logprobs`, `response_format` außer Text, Bilder), werden mit `400` und Grund abgelehnt, unbekannte Zusatzfelder toleriert.
 
 Auf localhost muss der `Host`-Kopf der Anfrage zu localhost passen; das schützt vor Webseiten, die den Browser per DNS-Rebinding auf den lokalen Server lenken. Trennt ein Client die Verbindung, endet die Rechnung.
 
-Hinweis für Windows: Ein geladenes Modell ist als Datei gesperrt und lässt sich erst nach dem Entladen (Programm beenden oder anderes Modell laden) löschen oder überschreiben.
+Hinweis für Windows: Ein geladenes Modell ist als Datei gesperrt und lässt sich erst nach dem Entladen (`models.unload`, Ablauf der Haltedauer oder Programm beenden) löschen oder überschreiben.
 
 ## Umgebungsvariablen
 
@@ -138,6 +156,8 @@ Hinweis für Windows: Ein geladenes Modell ist als Datei gesperrt und lässt sic
 | `LLMCRAFT_MODELS` | Modellordner (Vorgabe: `<home>\models`) |
 | `LLMCRAFT_LLAMA_SERVER` | Pfad zu `llama-server` (optional) |
 | `LLMCRAFT_API_TOKEN` | Token für `serve` |
+| `LLMCRAFT_MAX_MODELS` | höchstens so viele gleichzeitig geladene Modelle der eigenen Engine (Vorgabe 3, höchstens 16) |
+| `LLMCRAFT_MODEL_MEMORY` | Speichergrenze dafür in GiB (Vorgabe: drei Viertel des Arbeitsspeichers) |
 | `LLMCRAFT_THREADS` | Rechen-Threads der eigenen Engine (Vorgabe: physische Kerne, auf Apple Silicon die Leistungskerne) |
 | `LLMCRAFT_NO_SIMD` | gesetzt: eigene Engine ohne AVX2-/NEON-Kern (zur Fehlersuche) |
 | `RAYON_NUM_THREADS` | Rechen-Threads der eigenen Engine (Vorgabe: alle Kerne) |

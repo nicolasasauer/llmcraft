@@ -38,6 +38,9 @@ pub struct ChatArgs {
     pub context_length: Option<u32>,
     #[serde(default)]
     pub gpu: GpuMode,
+    /// Haltedauer des Modells in Sekunden nach dieser Antwort.
+    #[serde(default)]
+    pub keep_alive: Option<u32>,
     /// Denkschritte anfordern; ohne Angabe je nach Modell.
     #[serde(default)]
     pub think: Option<bool>,
@@ -86,10 +89,11 @@ fn check_sampling(args: &ChatArgs) -> Result<(), CmdError> {
     if args.max_tokens == Some(0) {
         return Err(CmdError::invalid("max_tokens muss mindestens 1 sein"));
     }
-    if args.context_length.is_some_and(|c| !(256..=1_048_576).contains(&c)) {
-        return Err(CmdError::invalid("context_length muss zwischen 256 und 1048576 liegen"));
-    }
-    Ok(())
+    load_options(args).check().map_err(CmdError::invalid)
+}
+
+fn load_options(args: &ChatArgs) -> LoadOptions {
+    LoadOptions { context_length: args.context_length, gpu: args.gpu, keep_alive: args.keep_alive }
 }
 
 pub async fn chat(ctx: &Ctx, args: ChatArgs) -> Result<ChatResult, CmdError> {
@@ -100,7 +104,7 @@ pub async fn chat(ctx: &Ctx, args: ChatArgs) -> Result<ChatResult, CmdError> {
         model: model.id.clone(),
         messages,
         sampling: Sampling { temperature: args.temperature, top_p: args.top_p, max_tokens: args.max_tokens, seed: args.seed, stop: Vec::new() },
-        load: LoadOptions { context_length: args.context_length, gpu: args.gpu },
+        load: load_options(&args),
         think: args.think,
     };
     let stream = ctx.engine.chat(&model, req);
@@ -159,6 +163,7 @@ command!(
             "seed": schema::integer("Seed", 0, u64::MAX),
             "context_length": schema::integer("Kontextlänge in Tokens (wirkt beim Laden)", 256, 1_048_576),
             "gpu": schema::one_of("GPU-Anteil", &["auto", "max", "off"]),
+            "keep_alive": schema::integer("Haltedauer des Modells in Sekunden nach der Antwort (0 = gleich entladen)", 0, llmc_core::MAX_KEEP_ALIVE_SECS as u64),
             "think": schema::boolean("Denkschritte an- oder abschalten; ohne Angabe je nach Modell"),
         }),
         &["model"]

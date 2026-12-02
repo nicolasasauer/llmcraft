@@ -13,14 +13,18 @@
 //!   `response_format` außer Text). `stop` wird unterstützt. Reine
 //!   Feineinstellungen und unbekannte Zusatzfelder werden toleriert.
 //! * Denkschritte kommen getrennt als `reasoning_content`.
+//! * Zusatzfeld `keep_alive` (Sekunden oder `30s`/`5m`/`2h`, höchstens ein
+//!   Tag) wie bei Ollama: so lange bleibt das Modell nach der Antwort geladen.
+//!   `/v1/models` zeigt je Modell, ob es geladen ist, mit Kontext,
+//!   Restlaufzeit und ob es angeheftet ist.
 //! * Trennt der Client die Verbindung, endet die Rechnung (mit und ohne Stream).
 
 use crate::ui;
 use anyhow::{bail, Context, Result};
 use clap::Args;
 use futures_util::StreamExt;
-use llmc_core::{ChatMessage, ChatRequest, Event, LoadOptions, Role, Sampling};
-use llmc_engine::Engine;
+use llmc_core::{parse_keep_alive, ChatMessage, ChatRequest, Event, LoadOptions, Role, Sampling};
+use llmc_engine::{Engine, ModelEntry, ModelState};
 use serde_json::{json, Value};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -222,16 +226,38 @@ async fn handle(mut s: TcpStream, state: Arc<State>) -> Result<()> {
         ("GET", "/health") => respond(&mut s, 200, &json!({"status": "ok"})).await,
         ("GET", "/v1/models") => {
             let list = state.engine.list().await;
-            let data: Vec<Value> = list
-                .models
-                .iter()
-                .map(|m| json!({"id": m.full_name(), "object": "model", "created": 0, "owned_by": m.backend}))
-                .collect();
+            let data: Vec<Value> = list.models.iter().map(model_json).collect();
             respond(&mut s, 200, &json!({"object": "list", "data": data})).await
         }
         ("POST", "/v1/chat/completions") => chat(&mut s, &state, &req.body).await,
         (_, "/v1/models" | "/v1/chat/completions") => respond(&mut s, 405, &error("Methode nicht erlaubt", "invalid_request_error")).await,
         _ => respond(&mut s, 404, &error(format!("unbekannter Pfad {path}"), "invalid_request_error")).await,
+    }
+}
+
+/// Ein Eintrag für `/v1/models`: die OpenAI-Felder und dazu der Ladezustand.
+/// Unbekannte Werte stehen als `null`; den Grund nennt `models.list`.
+fn model_json(m: &ModelEntry) -> Value {
+    let loaded = m.state == ModelState::Loaded;
+    json!({
+        "id": m.full_name(),
+        "object": "model",
+        "created": 0,
+        "owned_by": m.backend,
+        "state": if loaded { "loaded" } else { "not_loaded" },
+        "context_length": m.context_length.get(),
+        "pinned": if loaded { m.pinned.get().copied() } else { Some(false) },
+        "keep_alive_remaining_s": if loaded { m.keep_alive_remaining_s.get().copied() } else { None },
+    })
+}
+
+/// Liest `keep_alive`: Zahl (Sekunden) oder Text mit Einheit.
+fn parse_keep_alive_field(v: &Value) -> Result<Option<u32>, String> {
+    match v {
+        Value::Null => Ok(None),
+        Value::Number(n) => parse_keep_alive(&n.to_string()).map(Some),
+        Value::String(s) => parse_keep_alive(s).map(Some),
+        _ => Err("keep_alive muss eine Zahl (Sekunden) oder ein Text wie \"5m\" sein".into()),
     }
 }
 
@@ -300,13 +326,14 @@ fn parse_chat(body: &[u8], ctx: Option<u32>) -> Result<(String, ChatRequest, boo
         Some(_) => Some(true),
         None => v["chat_template_kwargs"]["enable_thinking"].as_bool(),
     };
+    let keep_alive = parse_keep_alive_field(&v["keep_alive"])?;
     let stream = v["stream"].as_bool().unwrap_or(false);
     let include_usage = v["stream_options"]["include_usage"].as_bool().unwrap_or(false);
     let req = ChatRequest {
         model: String::new(),
         messages,
         sampling: Sampling { temperature: f("temperature"), top_p: f("top_p"), max_tokens, seed: v["seed"].as_u64(), stop },
-        load: LoadOptions { context_length: ctx, ..Default::default() },
+        load: LoadOptions { context_length: ctx, keep_alive, ..Default::default() },
         think,
     };
     Ok((model, req, stream, include_usage))
@@ -435,6 +462,20 @@ async fn sse(s: &mut TcpStream, v: &Value) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{is_local_host, parse_chat, same_token};
+
+    #[test]
+    fn keep_alive_is_an_accepted_extra_field() {
+        let base = |extra: &str| format!(r#"{{"model":"m","messages":[]{extra}}}"#);
+        let (_, r, _, _) = parse_chat(base(r#","keep_alive":600"#).as_bytes(), None).unwrap();
+        assert_eq!(r.load.keep_alive, Some(600));
+        let (_, r, _, _) = parse_chat(base(r#","keep_alive":"5m""#).as_bytes(), None).unwrap();
+        assert_eq!(r.load.keep_alive, Some(300));
+        let (_, r, _, _) = parse_chat(base("").as_bytes(), None).unwrap();
+        assert_eq!(r.load.keep_alive, None);
+        assert!(parse_chat(base(r#","keep_alive":-1"#).as_bytes(), None).unwrap_err().contains("anheften"));
+        assert!(parse_chat(base(r#","keep_alive":"3d""#).as_bytes(), None).is_err());
+        assert!(parse_chat(base(r#","keep_alive":999999"#).as_bytes(), None).unwrap_err().contains("höchstens"));
+    }
 
     #[test]
     fn host_header_must_be_local() {

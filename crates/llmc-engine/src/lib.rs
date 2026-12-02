@@ -15,6 +15,7 @@ mod lmstudio;
 mod local;
 mod native;
 mod ollama;
+mod pool;
 mod sse;
 
 pub use llamacpp::LlamaCpp;
@@ -36,7 +37,7 @@ pub use lmstudio::LmStudio;
 pub use ollama::Ollama;
 
 use async_trait::async_trait;
-use llmc_core::{ChatRequest, Event, Fact};
+use llmc_core::{ChatRequest, Event, Fact, LoadOptions};
 use serde::Serialize;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -73,6 +74,10 @@ pub struct ModelEntry {
     /// Bei geladenen Modellen: belegter Grafikspeicher.
     pub vram_bytes: Fact<u64>,
     pub context_length: Fact<u64>,
+    /// Bei geladenen Modellen: angeheftet (wird weder verdrängt noch läuft es ab).
+    pub pinned: Fact<bool>,
+    /// Bei geladenen Modellen: Sekunden bis zum Entladen, wenn keine Anfrage kommt.
+    pub keep_alive_remaining_s: Fact<u64>,
     pub thinking: Fact<bool>,
     pub tools: Fact<bool>,
     /// Pfad der GGUF-Datei, wenn bekannt.
@@ -92,8 +97,34 @@ pub trait Backend: Send + Sync {
     async fn models(&self) -> Result<Vec<ModelEntry>, String>;
     /// Schickt Ereignisse in `tx`, endet mit `Done` oder `Error`.
     async fn chat(&self, req: ChatRequest, tx: mpsc::Sender<Event>);
+    /// Lädt ein Modell vor, ohne zu antworten (Vorwärmen). `pin` heftet es
+    /// zusätzlich an.
+    async fn load(&self, model: &str, opts: &LoadOptions, pin: bool) -> Result<LoadReport, String> {
+        let _ = (model, opts, pin);
+        Err(format!("{} kann Modelle nicht vorwärmen", self.id()))
+    }
+    /// Entlädt ein Modell. `Ok(false)`, wenn es nicht geladen war.
+    async fn unload(&self, model: &str) -> Result<bool, String> {
+        let _ = model;
+        Err(format!("{} kann Modelle nicht gezielt entladen", self.id()))
+    }
+    /// Heftet ein geladenes Modell an oder löst es.
+    async fn set_pinned(&self, model: &str, pinned: bool) -> Result<(), String> {
+        let _ = (model, pinned);
+        Err(format!("{} kennt kein Anheften", self.id()))
+    }
     /// Gibt Ressourcen frei (z. B. beendet einen gestarteten Server).
     async fn shutdown(&self) {}
+}
+
+/// Ergebnis des Vorwärmens.
+#[derive(Debug, Clone, Serialize)]
+pub struct LoadReport {
+    /// Ladezeit; 0 mit Hinweis, wenn das Modell schon geladen war.
+    pub load_ms: Fact<f64>,
+    pub context_length: Fact<u64>,
+    /// Hinweise beim Laden (z. B. welches Modell dafür entladen wurde).
+    pub notes: Vec<String>,
 }
 
 pub struct Engine {
@@ -191,6 +222,25 @@ impl Engine {
 
     fn backend(&self, id: &str) -> Option<&dyn Backend> {
         self.backends.iter().find(|b| b.id() == id).map(|b| b.as_ref())
+    }
+
+    fn backend_of(&self, model: &ModelEntry) -> Result<&dyn Backend, String> {
+        self.backend(model.backend).ok_or_else(|| format!("unbekanntes Backend {}", model.backend))
+    }
+
+    /// Lädt ein Modell vor (Vorwärmen), optional angeheftet.
+    pub async fn load(&self, model: &ModelEntry, opts: &LoadOptions, pin: bool) -> Result<LoadReport, String> {
+        self.backend_of(model)?.load(&model.id, opts, pin).await
+    }
+
+    /// Entlädt ein Modell. `Ok(false)`, wenn es nicht geladen war.
+    pub async fn unload(&self, model: &ModelEntry) -> Result<bool, String> {
+        self.backend_of(model)?.unload(&model.id).await
+    }
+
+    /// Heftet ein geladenes Modell an oder löst es.
+    pub async fn set_pinned(&self, model: &ModelEntry, pinned: bool) -> Result<(), String> {
+        self.backend_of(model)?.set_pinned(&model.id, pinned).await
     }
 
     /// Startet eine Antwort. Bei 10 s Stille kommt ein `Heartbeat`.

@@ -71,7 +71,7 @@ impl LlmTools {
 impl Tools for LlmTools {
     fn instructions(&self) -> String {
         "LLM Craft verwaltet lokale Sprachmodelle (eigene Engine; optional llama.cpp, Ollama, LM Studio) und lässt sie antworten. \
-         Nichts verlässt den Rechner, außer Anfragen an Hugging Face bei hub.*-Befehlen.\n\
+         Nichts verlässt den Rechner, außer Anfragen an Hugging Face bei hub.*-Befehlen und bei models.info, models.fit und models.pull mit einem Repo.\n\
          Ablauf: `chat` mit einem Modell aus `run_command {\"command\":\"models.list\"}`. \
          Jede Aktion ist ein Befehl: `list_commands` nennt IDs, Parameter-Schema und Wirkung, `run_command` führt einen aus, \
          `batch` mehrere nacheinander (hält beim ersten Fehler an, nimmt nichts zurück). \

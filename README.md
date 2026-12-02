@@ -96,7 +96,21 @@ Noch nicht dabei: Rechnen auf der GPU. Bis dahin kann ein vorhandener `llama-ser
 | `batch` | mehrere Befehle nacheinander, Halt beim ersten Fehler |
 | `chat` | ein lokales Modell antworten lassen (Kurzform für `chat.send`) |
 
-Befehle bisher: `app.links`, `app.doctor`, `models.list`, `hub.search`, `chat.send`. Sie liegen im Crate `llmc-commands` und lassen sich auch direkt aus Rust aufrufen (typisierte Funktionen wie `llmc_commands::chat`).
+Befehle (über `run_command` oder `batch`):
+
+| Befehl | Wirkung | Zweck |
+|---|---|---|
+| `app.links` | `read` | Quellcode und Links der ArtCraft-Suite |
+| `app.doctor` | `network` | Backends, GPU, Speicher, Modellordner und Hugging Face prüfen |
+| `models.list` | `read` | alle Modelle aller Backends |
+| `models.info` | `network` | Metadaten einer GGUF-Datei, lokal oder auf Hugging Face per HTTP-Range |
+| `models.fit` | `network` | passt das Modell bei `context_length` und `kv`? Ampel mit Grund, auch „nicht abschätzbar“ |
+| `models.pull` | `files` | Variante eines Repos herunterladen: fortsetzbar, mit SHA-256-Prüfung, Fortschritt und Abbruch |
+| `hub.search` | `network` | GGUF-Repos auf Hugging Face suchen |
+| `hub.files` | `network` | GGUF-Varianten eines Repos mit Hardware-Ampel |
+| `chat.send` | `load` | ein lokales Modell antworten lassen |
+
+Sie liegen im Crate `llmc-commands` und lassen sich auch direkt aus Rust aufrufen (typisierte Funktionen wie `llmc_commands::chat` oder `llmc_commands::pull`). Die CLI-Befehle `search`, `files`, `info`, `fit` und `pull` nutzen dieselben Funktionen.
 
 Einbinden, z. B. in Claude Code:
 

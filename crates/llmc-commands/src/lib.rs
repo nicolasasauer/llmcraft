@@ -16,16 +16,21 @@
 
 mod chat;
 mod doctor;
+mod gguf;
 mod hub;
 mod links;
 mod models;
+mod pull;
 pub mod schema;
+pub mod target;
 
 pub use chat::{chat, ChatArgs, ChatResult};
 pub use doctor::{doctor, DoctorArgs, DoctorReport};
-pub use hub::{search, SearchArgs};
+pub use gguf::{fit, info, FitArgs, FitResult, InfoArgs, InfoResult};
+pub use hub::{files, search, FileRow, FilesArgs, FilesResult, SearchArgs};
 pub use links::{links, Links, LinksArgs};
 pub use models::{models, ModelsArgs};
+pub use pull::{pull, Checksum, PullArgs, PullResult, PulledFile};
 pub use tokio_util::sync::CancellationToken;
 
 use async_trait::async_trait;
@@ -236,6 +241,10 @@ impl Registry {
         r.add(Box::new(doctor::Cmd));
         r.add(Box::new(models::Cmd));
         r.add(Box::new(hub::SearchCmd));
+        r.add(Box::new(hub::FilesCmd));
+        r.add(Box::new(gguf::InfoCmd));
+        r.add(Box::new(gguf::FitCmd));
+        r.add(Box::new(pull::PullCmd));
         r.add(Box::new(chat::Cmd));
         r
     }
@@ -303,6 +312,37 @@ mod tests {
         for s in r.list() {
             assert_eq!(s.params["type"], "object", "{}", s.id);
             assert_eq!(s.params["additionalProperties"], false, "{}", s.id);
+        }
+    }
+
+    #[test]
+    fn required_fields_are_declared_properties() {
+        for s in Registry::with_defaults().list() {
+            let props = s.params["properties"].as_object().unwrap();
+            for r in s.params["required"].as_array().into_iter().flatten() {
+                assert!(props.contains_key(r.as_str().unwrap()), "{}: {r}", s.id);
+            }
+        }
+    }
+
+    #[test]
+    fn new_commands_are_registered_with_their_effect() {
+        let r = Registry::with_defaults();
+        let effect = |id: &str| r.get(id).unwrap_or_else(|| panic!("{id} fehlt")).spec().effect;
+        assert_eq!(effect("hub.files"), Effect::Network);
+        assert_eq!(effect("models.info"), Effect::Network);
+        assert_eq!(effect("models.fit"), Effect::Network);
+        assert_eq!(effect("models.pull"), Effect::Files);
+        let fit = r.get("models.fit").unwrap().spec().params;
+        assert_eq!(fit["properties"]["kv"]["enum"], json!(["f16", "q8_0", "q4_0"]));
+        assert_eq!(fit["required"], json!(["target"]));
+    }
+
+    #[tokio::test]
+    async fn missing_required_parameter_is_rejected() {
+        for id in ["hub.files", "models.info", "models.fit", "models.pull"] {
+            let e = Registry::with_defaults().run(id, json!({}), &ctx()).await.unwrap_err();
+            assert_eq!(e.kind, ErrorKind::InvalidArgs, "{id}");
         }
     }
 

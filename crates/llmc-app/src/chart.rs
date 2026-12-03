@@ -268,15 +268,54 @@ fn fill_under(painter: &egui::Painter, points: &[Pos2], base: f32, color: Color3
     painter.add(egui::Shape::mesh(mesh));
 }
 
+/// Die Verlaufslinie einer Kachel.
+pub struct Spark<'a> {
+    pub values: &'a [Option<f64>],
+    /// Obergrenze der Achse; ohne sie der größte Wert.
+    pub y_max: Option<f64>,
+    /// Index in `data.series.*`.
+    pub color: usize,
+}
+
 /// Eine Kachel der Übersicht: Name, großer Wert, eine Zeile dazu. Die Kacheln
-/// einer Reihe teilen sich die Breite.
-pub fn tile(ui: &mut Ui, title: &str, value: &str, detail: &str, warn: bool) {
+/// einer Reihe teilen sich die Breite. Mit einer Verlaufslinie ist sie ein
+/// Schalter für ihr Diagramm; zurück kommt, ob sie geklickt wurde.
+pub fn tile(ui: &mut Ui, inks: &Inks, title: &str, value: &str, detail: &str, warn: bool, spark: Option<Spark<'_>>, selected: bool) -> bool {
+    let mut clicked = false;
     Stack::new().fill_width().surface(SurfaceKind::Panel).pad(Pad::Roomy).gap(Gap::Tight).id_salt(title).show(ui, |ui, _| {
         Text::new(title.to_string()).role(TypeRole::Label).shade(Shade::Muted).show(ui);
         Text::new(value.to_string()).role(TypeRole::Heading).elide(Elide::End).show(ui);
         let detail = Text::new(detail.to_string()).role(TypeRole::Caption).elide(Elide::End);
         if warn { detail.tone(Tone::Warn) } else { detail.shade(Shade::Muted) }.show(ui);
+        let Some(spark) = &spark else { return };
+        let color = inks.series[spark.color % 8];
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width().max(40.0), 30.0), Sense::hover());
+        let line = rect.shrink2(Vec2::new(0.0, 3.0));
+        let y_max = spark.y_max.unwrap_or_else(|| spark.values.iter().flatten().copied().fold(0.0, f64::max)).max(1e-9);
+        let n = spark.values.len().max(2) as f32 - 1.0;
+        let mut run: Vec<Pos2> = Vec::new();
+        let painter = ui.painter_at(rect);
+        for (i, v) in spark.values.iter().enumerate() {
+            match v {
+                Some(v) => run.push(Pos2::new(line.left() + i as f32 / n * line.width(), line.bottom() - (v / y_max).clamp(0.0, 1.0) as f32 * line.height())),
+                None if run.len() >= 2 => {
+                    painter.add(egui::Shape::line(std::mem::take(&mut run), Stroke::new(1.5, color)));
+                }
+                None => run.clear(),
+            }
+        }
+        if run.len() >= 2 {
+            fill_under(&painter, &run, line.bottom(), color.gamma_multiply(0.15));
+            painter.add(egui::Shape::line(run, Stroke::new(1.5, color)));
+        }
+        // Die gewählte Kachel trägt einen Strich in ihrer Farbe.
+        let mark = egui::Rect::from_min_max(Pos2::new(rect.left(), rect.bottom() - 2.0), rect.right_bottom());
+        painter.rect_filled(mark, 1.0, if selected { color } else { inks.grid });
+        let response = ui.interact(ui.min_rect(), ui.scope_id().with("tile"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, selected, format!("Diagramm {title}")));
+        clicked = response.clicked();
     });
+    clicked
 }
 
 #[cfg(test)]

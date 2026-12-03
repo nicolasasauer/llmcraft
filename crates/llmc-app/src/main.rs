@@ -11,6 +11,7 @@
 mod app;
 mod chart;
 mod library;
+mod markdown;
 mod monitor;
 mod state;
 mod system;

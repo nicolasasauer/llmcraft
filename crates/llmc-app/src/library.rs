@@ -2,6 +2,13 @@
 //! Dateien eines Repos mit Hardware-Ampel und Downloads mit Fortschritt.
 
 use crate::app::{button, muted, primary, row, rows, Core};
+use craft::behavior::IconId;
+use craft::theme::variant::Variant;
+use craft::ui::choice::Segmented;
+use craft::ui::runtime::env::WindowKey;
+use craft::ui::runtime::toast::{self, Toast, ToastAction, ToastEnd, ToastId};
+use std::collections::HashMap;
+use std::path::PathBuf;
 use crate::state::{Loadable, Shared};
 use craft::theme::variant::Tone;
 use craft::behavior::ColumnWidth;
@@ -18,13 +25,13 @@ use craft::ui::text::TextField;
 use egui::Ui;
 use llmc_core::{human_bytes, Fact};
 use llmc_gguf::{KvType, ModelSummary};
-use llmc_hub::{RepoHit, Variant};
+use llmc_hub::RepoHit;
 use llmc_hw::{FitInput, Verdict};
 
 struct RepoFiles {
     repo: String,
     summary: Result<ModelSummary, String>,
-    variants: Vec<Variant>,
+    variants: Vec<llmc_hub::Variant>,
 }
 
 #[derive(Clone)]
@@ -42,8 +49,39 @@ struct Download {
     state: DlState,
 }
 
+impl Download {
+    fn fraction(&self) -> f32 {
+        if self.total > 0 { self.have as f32 / self.total as f32 } else { 0.0 }
+    }
+
+    fn progress_line(&self) -> String {
+        format!("{} von {}", human_bytes(self.have), human_bytes(self.total))
+    }
+}
+
+/// Die Karte am Fensterrand zu einem Download.
+#[derive(Clone)]
+enum Card {
+    None,
+    Progress(ToastId),
+    /// Fertig; die Karte bietet den Chat mit diesem Modell an.
+    Done(ToastId, String),
+    Closed,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Mine,
+    Hub,
+}
+
 pub struct Library {
     core: Core,
+    tab: Tab,
+    /// Je Download seine Karte, in der Reihenfolge von `downloads`.
+    toasts: Vec<Card>,
+    /// KV-Cache-Bytes je Token aus dem Kopf einer eigenen Datei; `None`, solange er gelesen wird.
+    kv: Shared<HashMap<PathBuf, Option<Fact<f64>>>>,
     filter: String,
     query: String,
     results: Shared<Loadable<Vec<RepoHit>>>,
@@ -82,6 +120,9 @@ impl Library {
     pub fn new(core: Core) -> Self {
         Library {
             core,
+            tab: Tab::Mine,
+            toasts: Vec::new(),
+            kv: Shared::default(),
             filter: String::new(),
             query: String::new(),
             results: Shared::default(),
@@ -97,24 +138,128 @@ impl Library {
     }
 
     pub fn ui(&mut self, ui: &mut Ui) {
-        Row::new().fill().pad(Pad::Regular).gap(Gap::Section).show(ui, |ui, _| {
-            Panel::new("Meine Modelle").titled().framed().pad(Pad::Roomy).show(ui, |ui, _| rows(ui, |ui| self.local(ui)));
-            Panel::new("Hugging Face").titled().framed().pad(Pad::Roomy).show(ui, |ui, _| rows(ui, |ui| self.hub(ui)));
+        let mine = self.core.models.lock().ready().map(|l| l.models.len());
+        let tabs = [
+            Entry::new(Tab::Mine, match mine {
+                Some(n) => format!("Meine Modelle · {n}"),
+                None => "Meine Modelle".to_string(),
+            }),
+            Entry::new(Tab::Hub, "Hugging Face".to_string()),
+        ];
+        let mut go = false;
+        Stack::new().fill().pad(Pad::Regular).gap(Gap::Section).show(ui, |ui, _| {
+            // Eine Leiste für beide Listen: Umschalter, ein Suchfeld, die passende Aktion.
+            Row::new().fill_width().gap(Gap::Item).show(ui, |ui, _| {
+                Segmented::new("Quelle", Bind::bound(&mut self.tab), &tabs).show(ui);
+                match self.tab {
+                    Tab::Mine => {
+                        TextField::search("Filter", Bind::bound(&mut self.filter)).placeholder("Meine Modelle filtern").sizing(Sizing::FillWidth).show(ui);
+                        if Button::new("Aktualisieren").icon(IconId::new("refresh")).show(ui).clicks > 0 {
+                            self.core.refresh_models();
+                        }
+                    }
+                    Tab::Hub => {
+                        let out = TextField::search("Suche", Bind::bound(&mut self.query))
+                            .placeholder("Auf Hugging Face suchen, z. B. qwen3, gemma, mistral")
+                            .submits()
+                            .sizing(Sizing::FillWidth)
+                            .show(ui);
+                        go |= out.submitted;
+                        go |= primary(ui, "Suchen", !self.query.trim().is_empty());
+                    }
+                }
+            });
+            Panel::new("Modelle").framed().pad(Pad::Roomy).show(ui, |ui, _| {
+                rows(ui, |ui| match self.tab {
+                    Tab::Mine => self.local(ui),
+                    Tab::Hub => self.hub(ui),
+                })
+            });
         });
+        if go && !self.query.trim().is_empty() {
+            self.search();
+        }
+    }
+
+    /// Hält zu jedem laufenden Download eine Karte mit Fortschritt am
+    /// Fensterrand, in jedem Bereich; ist er fertig, bietet sie den Chat an.
+    pub fn sync_toasts(&mut self, ctx: &egui::Context) {
+        let window = WindowKey::main();
+        let list = self.downloads.get();
+        self.toasts.resize(list.len(), Card::None);
+        for (d, card) in list.iter().zip(self.toasts.iter_mut()) {
+            match (&d.state, &*card) {
+                (DlState::Running, Card::None) => {
+                    *card = Card::Progress(toast::post(ctx, &window, Toast::new(d.progress_line()).title(d.label.clone()).progress(d.fraction())));
+                }
+                (DlState::Running, Card::Progress(id)) => toast::set_progress(ctx, *id, d.fraction(), Some(d.progress_line().into())),
+                (DlState::Done(model), Card::None | Card::Progress(_)) => {
+                    if let Card::Progress(id) = card {
+                        toast::dismiss(ctx, *id);
+                    }
+                    let done = Toast::new(d.label.clone()).title("Download fertig").tone(Tone::Good).timeout(Some(20.0)).action(ToastAction::new("Chatten"));
+                    *card = Card::Done(toast::post(ctx, &window, done), model.clone());
+                }
+                (DlState::Failed(e), Card::None | Card::Progress(_)) => {
+                    if let Card::Progress(id) = card {
+                        toast::dismiss(ctx, *id);
+                    }
+                    toast::post(ctx, &window, Toast::new(e.clone()).title(format!("Download abgebrochen: {}", d.label)).tone(Tone::Bad).timeout(None));
+                    *card = Card::Closed;
+                }
+                (_, Card::Done(id, model)) => {
+                    if let Some(end) = toast::end(ctx, *id) {
+                        if end == ToastEnd::Action(0) {
+                            self.open_in_chat = Some(model.clone());
+                        }
+                        *card = Card::Closed;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Ob ein eigenes Modell bei üblichem Kontext auf diese Hardware passt.
+    /// Den Kopf der Datei liest ein Hintergrund-Task, einmal je Datei.
+    fn fit(&self, m: &llmc_engine::ModelEntry) -> Option<llmc_hw::FitReport> {
+        let (path, weights) = (m.path.as_ref()?, *m.disk_bytes.get()?);
+        let kv = match self.kv.lock().entry(path.clone()) {
+            std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(None);
+                let (kv, ctx, path) = (self.kv.clone(), self.core.ctx.clone(), path.clone());
+                self.core.rt.spawn_blocking(move || {
+                    let fact = match llmc_gguf::read_header_from_file(&path) {
+                        Ok(Ok(h)) => h.summary().kv_bytes_per_token(KvType::F16),
+                        Ok(Err(e)) => Fact::unknown(e.to_string()),
+                        Err(e) => Fact::unknown(e.to_string()),
+                    };
+                    kv.lock().insert(path, Some(fact));
+                    ctx.request_repaint();
+                });
+                None
+            }
+        }?;
+        let hw = self.core.hw.get();
+        let hw = hw.as_ref()?;
+        Some(llmc_hw::estimate(&FitInput {
+            weights_bytes: weights,
+            kv_bytes_per_token: kv,
+            context_length: llmc_engine::DEFAULT_CONTEXT as u64,
+            vram_free_bytes: hw.gpus.primary().map(|g| g.vram_free_bytes()).unwrap_or_else(|| Fact::unknown("keine GPU erkannt")),
+            ram_available_bytes: hw.memory.available_bytes.clone(),
+        }))
     }
 
     fn local(&mut self, ui: &mut Ui) {
-        Row::new().fill_width().gap(Gap::Item).show(ui, |ui, _| {
-            TextField::new("Filter", Bind::bound(&mut self.filter)).placeholder("Modelle filtern").sizing(Sizing::FillWidth).show(ui);
-            if button(ui, "Aktualisieren") {
-                self.core.refresh_models();
-            }
-        });
-
         let models = self.core.models.get();
         match models {
             Loadable::Idle | Loadable::Loading => {
-                Spinner::new().show(ui);
+                Row::new().gap(Gap::Item).show(ui, |ui, _| {
+                    Spinner::new().show(ui);
+                    muted(ui, "Modelle werden gelesen …");
+                });
             }
             Loadable::Failed(e) => {
                 Notice::new(Tone::Bad, e).show(ui);
@@ -123,7 +268,7 @@ impl Library {
                 for (backend, err) in &list.errors {
                     Notice::new(Tone::Warn, format!("{backend} nicht erreichbar: {err}")).show(ui);
                 }
-                let needle = self.filter.to_lowercase();
+                let needle = self.filter.trim().to_lowercase();
                 let mut last_backend = "";
                 let mut shown = 0;
                 for m in list.models.iter().filter(|m| needle.is_empty() || m.full_name().to_lowercase().contains(&needle)) {
@@ -132,6 +277,9 @@ impl Library {
                         Text::new(backend_title(m.backend)).role(craft::theme::TypeRole::SectionCaption).shade(Shade::Muted).show(ui);
                         last_backend = m.backend;
                     }
+                    let loaded = m.state == llmc_engine::ModelState::Loaded;
+                    // Ein geladenes Modell belegt seinen Speicher schon; die Schätzung gälte dem Rest.
+                    let fit = if loaded { None } else { self.fit(m) };
                     row(
                         ui,
                         ("model", m.full_name()),
@@ -147,42 +295,56 @@ impl Library {
                             Text::new(line).shade(Shade::Muted).elide(Elide::End).show(ui);
                         },
                         |ui| {
-                            if m.state == llmc_engine::ModelState::Loaded {
+                            if loaded {
                                 Badge::new("geladen").variant(crate::app::soft(Tone::Good)).show(ui);
                             }
-                            if button(ui, "Chatten") {
+                            if let Some(rep) = fit.as_ref().filter(|r| r.verdict != Verdict::NotEstimable) {
+                                let tip = format!(
+                                    "Bei {} Tokens Kontext: gesamt {} · {}",
+                                    tokens(llmc_engine::DEFAULT_CONTEXT as u64),
+                                    rep.total_bytes.explain(|b| human_bytes(*b)),
+                                    rep.reason.clone().unwrap_or_default()
+                                );
+                                Badge::new(rep.verdict.label()).variant(crate::app::soft(verdict_tone(rep.verdict))).tooltip(tip).show(ui);
+                            }
+                            if m.embedding.get() == Some(&true) {
+                                Badge::new("Embedding").tooltip("Liefert Vektoren statt Text; kein Chat.").show(ui);
+                            } else if Button::new("Chatten").icon(IconId::new("note")).show(ui).clicks > 0 {
                                 self.open_in_chat = Some(m.full_name());
                             }
                         },
                     );
                 }
                 if shown == 0 {
-                    muted(ui, if list.models.is_empty() { "Noch keine Modelle. Rechts auf Hugging Face suchen und eines laden." } else { "Kein Modell passt zum Filter." });
+                    let (text, label) = if list.models.is_empty() {
+                        ("Auf diesem Rechner liegt noch kein Modell.".to_string(), "Auf Hugging Face suchen".to_string())
+                    } else {
+                        ("Kein eigenes Modell passt zum Filter.".to_string(), format!("„{}“ auf Hugging Face suchen", self.filter.trim()))
+                    };
+                    muted(ui, text);
+                    let mut jump = false;
+                    Row::new().show(ui, |ui, _| jump |= Button::new(label.clone()).icon(IconId::new("search")).show(ui).clicks > 0);
+                    if jump {
+                        self.tab = Tab::Hub;
+                        if !self.filter.trim().is_empty() {
+                            self.query = self.filter.trim().to_string();
+                            self.search();
+                        }
+                    }
                 }
             }
         }
     }
 
     fn hub(&mut self, ui: &mut Ui) {
-        let mut go = false;
-        Row::new().fill_width().gap(Gap::Item).show(ui, |ui, _| {
-            let out = TextField::new("Suche", Bind::bound(&mut self.query))
-                .placeholder("z. B. qwen3, gemma, mistral")
-                .sizing(Sizing::FillWidth)
-                .show(ui);
-            go |= out.submitted;
-            go |= primary(ui, "Suchen", !self.query.trim().is_empty());
-        });
-        if go && !self.query.trim().is_empty() {
-            self.search();
-        }
-
         self.downloads_ui(ui);
 
         // Gewähltes Repo mit seinen Dateien.
         let chosen = !matches!(&*self.files.lock(), Loadable::Idle);
         if chosen {
-            if button(ui, "← Zurück zu den Suchergebnissen") {
+            let mut back = false;
+            Row::new().show(ui, |ui, _| back |= Button::new("Zurück zu den Treffern").variant(Variant::GHOST).show(ui).clicks > 0);
+            if back {
                 self.files.set(Loadable::Idle);
                 return;
             }
@@ -192,9 +354,12 @@ impl Library {
 
         let results = self.results.get();
         match results {
-            Loadable::Idle => muted(ui, "GGUF-Modelle suchen, Dateien prüfen und herunterladen."),
+            Loadable::Idle => muted(ui, "Oben nach GGUF-Modellen suchen. Zu jedem Treffer siehst du die Dateien und ob sie auf deine Hardware passen."),
             Loadable::Loading => {
-                Spinner::new().show(ui);
+                Row::new().gap(Gap::Item).show(ui, |ui, _| {
+                    Spinner::new().show(ui);
+                    muted(ui, "Hugging Face wird durchsucht …");
+                });
             }
             Loadable::Failed(e) => {
                 Notice::new(Tone::Bad, e).show(ui);
@@ -235,7 +400,7 @@ impl Library {
         let vram_free = gpu.as_ref().map(|g| g.vram_free_bytes()).unwrap_or_else(|| Fact::unknown("keine GPU erkannt"));
         let ram = hw.as_ref().map(|h| h.memory.available_bytes.clone()).unwrap_or_else(|| Fact::unknown("noch nicht gelesen"));
 
-        let mut download: Option<Variant> = None;
+        let mut download: Option<llmc_hub::Variant> = None;
         {
             let files = self.files.lock();
             match &*files {
@@ -394,7 +559,7 @@ impl Library {
         });
     }
 
-    fn download(&mut self, v: Variant) {
+    fn download(&mut self, v: llmc_hub::Variant) {
         let (hub, downloads, ctx, core) = (self.core.hub.clone(), self.downloads.clone(), self.core.ctx.clone(), self.core.clone());
         let label = v.files[0].path.rsplit('/').next().unwrap_or(&v.files[0].path).to_string();
         let index = {

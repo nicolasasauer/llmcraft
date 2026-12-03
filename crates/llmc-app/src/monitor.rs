@@ -6,7 +6,7 @@
 //! beide Wege schreiben und lesen dasselbe Format.
 
 use crate::app::{button, card, card_with, muted, page, primary, row, soft, Core};
-use crate::chart::{tile, Chart, Inks, Series, Unit};
+use crate::chart::{tile, Spark, Chart, Inks, Series, Unit};
 use craft::behavior::ColumnWidth;
 use craft::ui::display::{Elide, Shade};
 use craft::ui::layout::{empty_cell, GridFit};
@@ -98,6 +98,15 @@ fn utc_stamp(ms: u64) -> String {
     format!("{y:04}-{m:02}-{d:02}_{:02}-{:02}-{:02}Z", rest / 3600, rest % 3600 / 60, rest % 60)
 }
 
+/// Welches Diagramm groß unter den Kacheln steht.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Metric {
+    Cpu,
+    Ram,
+    Gpu,
+    Vram,
+}
+
 enum Source {
     Live,
     Recording { name: String, samples: Vec<Sample>, bad: usize },
@@ -106,6 +115,7 @@ enum Source {
 pub struct MonitorView {
     core: Core,
     window_secs: u64,
+    metric: Metric,
     /// Gemeinsamer Zeitpunkt unter dem Zeiger (aus dem letzten Bild).
     cursor: Option<u64>,
     source: Source,
@@ -183,7 +193,7 @@ fn extract<'a>(samples: impl Iterator<Item = &'a Sample> + Clone, from: u64) -> 
 
 impl MonitorView {
     pub fn new(core: Core) -> Self {
-        MonitorView { core, window_secs: 300, cursor: None, source: Source::Live, list: None, error: None }
+        MonitorView { core, window_secs: 300, metric: Metric::Cpu, cursor: None, source: Source::Live, list: None, error: None }
     }
 
     pub fn ui(&mut self, ui: &mut Ui) {
@@ -230,7 +240,7 @@ impl MonitorView {
                 card(ui, "", |ui| muted(ui, "Erste Messung läuft …"));
                 return;
             };
-            self.tiles(ui, &latest);
+            self.tiles(ui, inks, &latest, &x);
 
             let start = window.0;
             let describe = move |t: u64| {
@@ -242,48 +252,51 @@ impl MonitorView {
                     format!("{}:{:02} nach Beginn", s / 60, s % 60)
                 }
             };
-            let mut hover = None;
-            let h = 110.0;
-            let mut cpu = vec![Series { name: "gesamt".into(), color: CPU_INK, values: x.cpu.clone(), fill: true }];
-            if x.cpu_llm.iter().any(Option::is_some) {
-                cpu.push(Series { name: "LLM-Prozesse".into(), color: LLM_INK, values: x.cpu_llm.clone(), fill: false });
-            }
-            hover = hover.or(Chart { title: "CPU", unit: Unit::Percent, times: &x.times, series: cpu, window, y_max: None, limit: None, height: h }
-                .show(ui, inks, self.cursor, &describe));
-            let gpu: Vec<Series> = x
-                .gpu_names
-                .iter()
-                .enumerate()
-                .map(|(i, n)| Series { name: n.clone(), color: GPU_INKS[i % GPU_INKS.len()], values: x.gpu_util[i].clone(), fill: x.gpu_names.len() == 1 })
-                .collect();
-            hover = hover.or(Chart { title: "GPU-Last", unit: Unit::Percent, times: &x.times, series: gpu, window, y_max: None, limit: None, height: h }
-                .show(ui, inks, self.cursor, &describe));
+            // Ein Diagramm, groß: das der gewählten Kachel.
+            let h = 240.0;
             let vram_title = format!("Grafikspeicher · {}", x.primary.clone().unwrap_or_else(|| "keine GPU".into()));
-            hover = hover.or(Chart {
-                title: &vram_title,
-                unit: Unit::Bytes,
-                times: &x.times,
-                series: vec![
-                    Series { name: "VRAM".into(), color: VRAM_INK, values: x.vram_used.clone(), fill: true },
-                    Series { name: "im System-RAM".into(), color: SPILL_INK, values: x.vram_shared.clone(), fill: false },
-                ],
-                window,
-                y_max: x.vram_total,
-                limit: x.vram_total.map(|t| (t, "gesamt")),
-                height: h,
-            }
-            .show(ui, inks, self.cursor, &describe));
-            hover = hover.or(Chart {
-                title: "Arbeitsspeicher",
-                unit: Unit::Bytes,
-                times: &x.times,
-                series: vec![Series { name: "belegt".into(), color: RAM_INK, values: x.ram_used.clone(), fill: true }],
-                window,
-                y_max: x.ram_total,
-                limit: None,
-                height: h,
-            }
-            .show(ui, inks, self.cursor, &describe));
+            let chart = match self.metric {
+                Metric::Cpu => {
+                    let mut cpu = vec![Series { name: "gesamt".into(), color: CPU_INK, values: x.cpu.clone(), fill: true }];
+                    if x.cpu_llm.iter().any(Option::is_some) {
+                        cpu.push(Series { name: "LLM-Prozesse".into(), color: LLM_INK, values: x.cpu_llm.clone(), fill: false });
+                    }
+                    Chart { title: "CPU", unit: Unit::Percent, times: &x.times, series: cpu, window, y_max: None, limit: None, height: h }
+                }
+                Metric::Gpu => {
+                    let gpu: Vec<Series> = x
+                        .gpu_names
+                        .iter()
+                        .enumerate()
+                        .map(|(i, n)| Series { name: n.clone(), color: GPU_INKS[i % GPU_INKS.len()], values: x.gpu_util[i].clone(), fill: x.gpu_names.len() == 1 })
+                        .collect();
+                    Chart { title: "GPU-Last", unit: Unit::Percent, times: &x.times, series: gpu, window, y_max: None, limit: None, height: h }
+                }
+                Metric::Vram => Chart {
+                    title: &vram_title,
+                    unit: Unit::Bytes,
+                    times: &x.times,
+                    series: vec![
+                        Series { name: "VRAM".into(), color: VRAM_INK, values: x.vram_used.clone(), fill: true },
+                        Series { name: "im System-RAM".into(), color: SPILL_INK, values: x.vram_shared.clone(), fill: false },
+                    ],
+                    window,
+                    y_max: x.vram_total,
+                    limit: x.vram_total.map(|t| (t, "gesamt")),
+                    height: h,
+                },
+                Metric::Ram => Chart {
+                    title: "Arbeitsspeicher",
+                    unit: Unit::Bytes,
+                    times: &x.times,
+                    series: vec![Series { name: "belegt".into(), color: RAM_INK, values: x.ram_used.clone(), fill: true }],
+                    window,
+                    y_max: x.ram_total,
+                    limit: None,
+                    height: h,
+                },
+            };
+            let hover = chart.show(ui, inks, self.cursor, &describe);
             if hover != self.cursor {
                 self.cursor = hover;
                 ui.ctx().request_repaint();
@@ -411,7 +424,7 @@ impl MonitorView {
         }
     }
 
-    fn tiles(&self, ui: &mut Ui, s: &Sample) {
+    fn tiles(&mut self, ui: &mut Ui, inks: &Inks, s: &Sample, x: &Extract) {
         let gpu = s.gpus.iter().max_by_key(|g| g.gpu.vram_total_bytes.get().copied().unwrap_or(0));
         let pct = |f: &Fact<f64>| f.show(|v| format!("{v:.0} %"));
         let ram_used = known_b(&s.memory.total_bytes).zip(known_b(&s.memory.available_bytes)).map(|(t, a)| t - a);
@@ -423,38 +436,68 @@ impl MonitorView {
             .and_then(|g| g.vram_used_bytes.get().zip(g.vram_total_bytes.get()))
             .is_some_and(|(u, t)| *t > 0 && *u as f64 / *t as f64 >= 0.9);
         let spill = vram.and_then(|g| g.shared_used_bytes.get().copied()).unwrap_or(0);
+        // Die Last der Inferenz-GPU, wie die Kachel sie nennt.
+        let gpu_util = x.primary.as_ref().and_then(|n| x.gpu_names.iter().position(|g| g == n)).map(|i| x.gpu_util[i].as_slice()).unwrap_or(&[]);
+        let current = self.metric;
+        let mut pick = None;
         Row::new().fill_width().gap(Gap::Section).show(ui, |ui, _| {
-            tile(ui, "CPU", &pct(&s.cpu.total_percent), &format!("{} logische Kerne", s.cpu.logical_cores), false);
-            tile(ui,
+            let spark = |values, y_max, color| Some(Spark { values, y_max, color });
+            if tile(ui, inks, "CPU", &pct(&s.cpu.total_percent), &format!("{} logische Kerne", s.cpu.logical_cores), false, spark(&x.cpu, Some(100.0), CPU_INK), current == Metric::Cpu) {
+                pick = Some(Metric::Cpu);
+            }
+            if tile(
+                ui,
+                inks,
                 "Arbeitsspeicher",
                 &ram_used.map(|u| human_bytes(u as u64)).unwrap_or_else(|| "—".into()),
                 &format!("von {}", s.memory.total_bytes.show(|b| human_bytes(*b))),
                 false,
-            );
+                spark(&x.ram_used, x.ram_total, RAM_INK),
+                current == Metric::Ram,
+            ) {
+                pick = Some(Metric::Ram);
+            }
             match gpu {
                 Some(g) => {
-                    tile(ui, "GPU-Last", &pct(&g.utilization_percent), &g.gpu.name, false);
+                    if tile(ui, inks, "GPU-Last", &pct(&g.utilization_percent), &g.gpu.name, false, spark(gpu_util, Some(100.0), GPU_INKS[0]), current == Metric::Gpu) {
+                        pick = Some(Metric::Gpu);
+                    }
                     let detail = if vram_full && spill >= 256 << 20 {
                         format!("fast voll, {} im System-RAM", human_bytes(spill))
                     } else {
                         format!("von {}", g.gpu.vram_total_bytes.show(|b| human_bytes(*b)))
                     };
-                    tile(ui,
+                    if tile(
+                        ui,
+                        inks,
                         "VRAM",
                         &g.gpu.vram_used_bytes.show(|b| human_bytes(*b)),
                         &detail,
                         vram_full && spill >= 256 << 20,
-                    );
+                        spark(&x.vram_used, x.vram_total, VRAM_INK),
+                        current == Metric::Vram,
+                    ) {
+                        pick = Some(Metric::Vram);
+                    }
                 }
-                None => tile(ui, "GPU", "—", "keine erkannt", false),
+                None => {
+                    tile(ui, inks, "GPU", "—", "keine erkannt", false, None, false);
+                }
             }
-            tile(ui,
+            tile(
+                ui,
+                inks,
                 "LLM-Prozesse",
                 &human_bytes(llm_vram),
                 &format!("VRAM · {:.0} % CPU · {} {}", llm_cpu, llm.len(), if llm.len() == 1 { "Programm" } else { "Programme" }),
                 false,
+                None,
+                false,
             );
         });
+        if let Some(metric) = pick {
+            self.metric = metric;
+        }
     }
 }
 

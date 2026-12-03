@@ -7,8 +7,9 @@ use crate::state::{Loadable, Shared};
 use crate::system::System;
 use crate::workbench::Workbench;
 use craft::ui::buttons::Button;
-use craft::ui::choice::Segmented;
-use craft::ui::contract::{Bind, Entry, Gap, Pad, Props as _, Scroll, Show as _, ShowContainer as _};
+use craft::behavior::IconId;
+use craft::ui::contract::{Gap, LeastWidth, Pad, Props as _, Scroll, Show as _, ShowContainer as _, Sizing};
+use craft::ui::shell::{Slot, SlotSize};
 use craft::ui::display::{Badge, Divider, Progress, Text};
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::style::SurfaceKind;
@@ -26,8 +27,8 @@ use std::time::Duration;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum View {
-    #[default]
     Library,
+    #[default]
     Workbench,
     Monitor,
     System,
@@ -144,25 +145,50 @@ impl App {
         }
     }
 
-    fn options_bar(&mut self, ui: &mut Ui) {
-        let entries =
-            [
-                Entry::new(View::Library, "Bibliothek"),
-                Entry::new(View::Workbench, "Chat"),
-                Entry::new(View::Monitor, "Monitor"),
-                Entry::new(View::System, "System"),
-            ];
-        ui.horizontal(|ui| {
-            Segmented::new("Bereich", Bind::bound(&mut self.view), &entries).show(ui);
-            ui.add_space(12.0);
-            if self.view == View::Workbench {
-                self.workbench.model_picker(ui);
-            }
+    /// Die Seitenleiste: die Bereiche mit Symbol und Namen, unten der
+    /// Wechsel zwischen hell und dunkel.
+    fn nav(&mut self, ui: &mut Ui) {
+        // Hell oder dunkel, wie das Theme gerade aufgelöst ist (auch bei „wie das System“).
+        let dark = craft::ui::style::StyleCx::with_root(ui.ctx(), |cx| {
+            let [r, g, b, _] = cx.tokens.tokens().color.surface.panel.0;
+            u32::from(r) + u32::from(g) + u32::from(b) < 384
         });
+        let (mut pick, mut flip) = (None, false);
+        let current = self.view;
+        Stack::new()
+            .sizing(Sizing::FillHeight)
+            .surface(SurfaceKind::Chrome)
+            .pad(Pad::Regular)
+            .gap(Gap::Tight)
+            .least_width(LeastWidth::SideMenu)
+            .show(ui, |ui, _| {
+                for (view, icon, label) in [
+                    (View::Workbench, "note", "Chat"),
+                    (View::Library, "layers", "Modelle"),
+                    (View::Monitor, "chart_line", "Monitor"),
+                    (View::System, "settings", "System"),
+                ] {
+                    if nav_item(ui, icon, label, current == view) {
+                        pick = Some(view);
+                    }
+                }
+                Divider::horizontal().show(ui);
+                let (icon, label) = if dark { ("sun", "Hell") } else { ("moon", "Dunkel") };
+                flip |= nav_item(ui, icon, label, false);
+            });
+        if let Some(view) = pick {
+            self.view = view;
+        }
+        if flip {
+            self.env.mode = if dark { craft::theme::ModeChoice::Light } else { craft::theme::ModeChoice::Dark };
+        }
         // Ein Modell aus der Bibliothek im Chat öffnen.
         if let Some(model) = self.library.take_open_in_chat() {
             self.workbench.select_model(model);
             self.view = View::Workbench;
+        }
+        if self.workbench.take_open_library() {
+            self.view = View::Library;
         }
     }
 
@@ -227,8 +253,9 @@ impl ShellApp for App {
     }
 
     fn ui(&mut self, ui: &mut Ui) {
+        self.library.sync_toasts(ui.ctx());
         AppShell::new(WindowKey::main())
-            .options_bar(true, |_| None, |ui, _, app: &mut App| app.options_bar(ui))
+            .start(Slot::new("nav").size(SlotSize::Content).label("Bereiche"), |_| None, |ui, _, app: &mut App| app.nav(ui))
             .status(true, |_| None, |ui, _, app: &mut App| app.status_bar(ui))
             .body(|ui, _, app: &mut App| app.body(ui))
             .show(ui, self);
@@ -240,6 +267,18 @@ impl ShellApp for App {
         self.core.rt.block_on(async move { engine.shutdown().await });
         CloseDecision::Close
     }
+}
+
+/// Ein Eintrag der Seitenleiste; `true`, wenn er geklickt wurde.
+fn nav_item(ui: &mut Ui, icon: &'static str, label: &str, selected: bool) -> bool {
+    Button::new(label.to_string())
+        .icon(IconId::new(icon))
+        .variant(if selected { craft::theme::variant::Variant::look(craft::theme::variant::Emphasis::Filled, craft::theme::variant::Tone::Neutral) } else { craft::theme::variant::Variant::GHOST })
+        .align(craft::ui::primitives::HAlign::Start)
+        .sizing(Sizing::FillWidth)
+        .show(ui)
+        .clicks
+        > 0
 }
 
 /// Eine Listenzeile: links der Inhalt über die freie Breite, rechts die

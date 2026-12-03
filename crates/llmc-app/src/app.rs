@@ -7,9 +7,12 @@ use crate::state::{Loadable, Shared};
 use crate::system::System;
 use crate::workbench::Workbench;
 use craft::ui::buttons::Button;
-use craft::ui::choice::Segmented;
-use craft::ui::contract::{Bind, Entry, Props as _, Show as _};
-use craft::ui::display::{Badge, Progress, Text};
+use craft::behavior::IconId;
+use craft::ui::contract::{Gap, LeastWidth, Pad, Props as _, Scroll, Show as _, ShowContainer as _, Sizing};
+use craft::ui::shell::{Slot, SlotSize};
+use craft::ui::display::{Badge, Divider, Progress, Text};
+use craft::ui::layout_components::{Row, Stack};
+use craft::ui::style::SurfaceKind;
 use craft::ui::runtime::env::{RootEnv, WindowKey};
 use craft::ui::runtime::frame::FrameInput;
 use craft::ui::shell::app::ShellApp;
@@ -24,8 +27,8 @@ use std::time::Duration;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum View {
-    #[default]
     Library,
+    #[default]
     Workbench,
     Monitor,
     System,
@@ -142,25 +145,50 @@ impl App {
         }
     }
 
-    fn options_bar(&mut self, ui: &mut Ui) {
-        let entries =
-            [
-                Entry::new(View::Library, "Bibliothek"),
-                Entry::new(View::Workbench, "Chat"),
-                Entry::new(View::Monitor, "Monitor"),
-                Entry::new(View::System, "System"),
-            ];
-        ui.horizontal(|ui| {
-            Segmented::new("Bereich", Bind::bound(&mut self.view), &entries).show(ui);
-            ui.add_space(12.0);
-            if self.view == View::Workbench {
-                self.workbench.model_picker(ui);
-            }
+    /// Die Seitenleiste: die Bereiche mit Symbol und Namen, unten der
+    /// Wechsel zwischen hell und dunkel.
+    fn nav(&mut self, ui: &mut Ui) {
+        // Hell oder dunkel, wie das Theme gerade aufgelöst ist (auch bei „wie das System“).
+        let dark = craft::ui::style::StyleCx::with_root(ui.ctx(), |cx| {
+            let [r, g, b, _] = cx.tokens.tokens().color.surface.panel.0;
+            u32::from(r) + u32::from(g) + u32::from(b) < 384
         });
+        let (mut pick, mut flip) = (None, false);
+        let current = self.view;
+        Stack::new()
+            .sizing(Sizing::FillHeight)
+            .surface(SurfaceKind::Chrome)
+            .pad(Pad::Regular)
+            .gap(Gap::Tight)
+            .least_width(LeastWidth::SideMenu)
+            .show(ui, |ui, _| {
+                for (view, icon, label) in [
+                    (View::Workbench, "note", "Chat"),
+                    (View::Library, "layers", "Modelle"),
+                    (View::Monitor, "chart_line", "Monitor"),
+                    (View::System, "settings", "System"),
+                ] {
+                    if nav_item(ui, icon, label, current == view) {
+                        pick = Some(view);
+                    }
+                }
+                Divider::horizontal().show(ui);
+                let (icon, label) = if dark { ("sun", "Hell") } else { ("moon", "Dunkel") };
+                flip |= nav_item(ui, icon, label, false);
+            });
+        if let Some(view) = pick {
+            self.view = view;
+        }
+        if flip {
+            self.env.mode = if dark { craft::theme::ModeChoice::Light } else { craft::theme::ModeChoice::Dark };
+        }
         // Ein Modell aus der Bibliothek im Chat öffnen.
         if let Some(model) = self.library.take_open_in_chat() {
             self.workbench.select_model(model);
             self.view = View::Workbench;
+        }
+        if self.workbench.take_open_library() {
+            self.view = View::Library;
         }
     }
 
@@ -225,8 +253,9 @@ impl ShellApp for App {
     }
 
     fn ui(&mut self, ui: &mut Ui) {
+        self.library.sync_toasts(ui.ctx());
         AppShell::new(WindowKey::main())
-            .options_bar(true, |_| None, |ui, _, app: &mut App| app.options_bar(ui))
+            .start(Slot::new("nav").size(SlotSize::Content).label("Bereiche"), |_| None, |ui, _, app: &mut App| app.nav(ui))
             .status(true, |_| None, |ui, _, app: &mut App| app.status_bar(ui))
             .body(|ui, _, app: &mut App| app.body(ui))
             .show(ui, self);
@@ -240,17 +269,61 @@ impl ShellApp for App {
     }
 }
 
-/// Eine Listenzeile: links der Inhalt, rechts die Aktionen. Ohne
-/// Rechts-nach-links-Layout, das die Craft-Knöpfe nicht treffen lässt.
-pub fn row(ui: &mut Ui, actions_w: f32, left: impl FnOnce(&mut Ui), right: impl FnOnce(&mut Ui)) {
-    ui.horizontal(|ui| {
-        let w = (ui.available_width() - actions_w).max(80.0);
-        ui.allocate_ui_with_layout(egui::vec2(w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-            ui.set_min_width(w);
-            left(ui);
-        });
-        right(ui);
+/// Ein Eintrag der Seitenleiste; `true`, wenn er geklickt wurde.
+fn nav_item(ui: &mut Ui, icon: &'static str, label: &str, selected: bool) -> bool {
+    Button::new(label.to_string())
+        .icon(IconId::new(icon))
+        .variant(if selected { craft::theme::variant::Variant::look(craft::theme::variant::Emphasis::Filled, craft::theme::variant::Tone::Neutral) } else { craft::theme::variant::Variant::GHOST })
+        .align(craft::ui::primitives::HAlign::Start)
+        .sizing(Sizing::FillWidth)
+        .show(ui)
+        .clicks
+        > 0
+}
+
+/// Eine Listenzeile: links der Inhalt über die freie Breite, rechts die
+/// Aktionen in ihrer eigenen Breite, darunter eine Trennlinie.
+pub fn row(ui: &mut Ui, salt: impl egui::AsIdSalt, mut left: impl FnMut(&mut Ui), mut right: impl FnMut(&mut Ui)) {
+    Row::new().fill_width().gap(Gap::Section).id_salt(salt).show(ui, |ui, _| {
+        Stack::new().fill_width().gap(Gap::Tight).show(ui, |ui, _| left(ui));
+        Row::new().gap(Gap::Item).show(ui, |ui, _| right(ui));
     });
+    Divider::horizontal().show(ui);
+}
+
+/// Eine Karte: eigene Fläche mit Innenabstand und Überschrift, so breit wie
+/// der Platz.
+pub fn card(ui: &mut Ui, title: &str, add: impl FnMut(&mut Ui)) {
+    card_with(ui, title, |_| {}, add);
+}
+
+/// Wie [`card`], mit Aktionen am Ende der Überschriftenzeile.
+pub fn card_with(ui: &mut Ui, title: &str, mut actions: impl FnMut(&mut Ui), mut add: impl FnMut(&mut Ui)) {
+    Stack::new().fill_width().surface(SurfaceKind::Panel).pad(Pad::Roomy).gap(Gap::Stack).id_salt(title).show(ui, |ui, _| {
+        Row::new().fill_width().gap(Gap::Section).show(ui, |ui, _| {
+            Stack::new().fill_width().show(ui, |ui, _| {
+                Text::new(title.to_string()).role(craft::theme::TypeRole::Heading).show(ui);
+            });
+            Row::new().gap(Gap::Item).show(ui, |ui, _| actions(ui));
+        });
+        add(ui);
+    });
+}
+
+/// Der Inhalt eines Bereichs: Rand zum Fenster, Abstand zwischen den Karten,
+/// und er rollt, wenn er nicht passt.
+pub fn page(ui: &mut Ui, mut add: impl FnMut(&mut Ui)) {
+    Stack::new().fill().pad(Pad::Regular).gap(Gap::Section).scroll(Scroll::vertical()).show(ui, |ui, _| add(ui));
+}
+
+/// Ein Stapel mit dem üblichen Zeilenabstand, so breit wie der Platz.
+pub fn rows(ui: &mut Ui, mut add: impl FnMut(&mut Ui)) {
+    Stack::new().fill_width().gap(Gap::Stack).show(ui, |ui, _| add(ui));
+}
+
+/// Ein Hinweis in gedämpfter Schrift.
+pub fn muted(ui: &mut Ui, text: impl Into<String>) {
+    Text::new(text.into()).shade(craft::ui::display::Shade::Muted).show(ui);
 }
 
 /// Ein Badge-Ton: weiche Fläche in der Farbe des Tons.

@@ -44,7 +44,7 @@ llmcraft-cli install-shortcut
 
 | Befehl | Was er tut |
 |---|---|
-| `doctor` | prüft Backends, GPU, Speicher, Modellordner und Hugging Face; nennt, was fehlt |
+| `doctor` | prüft Backends, GPU, Speicher, Modellordner, Hugging Face und die Web-Recherche; nennt, was fehlt |
 | `models` | alle Modelle aller Backends in einer Liste (`--backend` filtert) |
 | `search <text>` | GGUF-Repos auf Hugging Face suchen |
 | `files <besitzer/repo>` | alle GGUF-Dateien eines Repos mit Hardware-Check je Quantisierung |
@@ -112,7 +112,7 @@ Befehle (über `run_command` oder `batch`):
 | Befehl | Wirkung | Zweck |
 |---|---|---|
 | `app.links` | `read` | Quellcode und Links der ArtCraft-Suite |
-| `app.doctor` | `network` | Backends, GPU, Speicher, Modellordner und Hugging Face prüfen |
+| `app.doctor` | `network` | Backends, GPU, Speicher, Modellordner, Hugging Face und Web-Recherche prüfen |
 | `models.list` | `read` | alle Modelle aller Backends |
 | `models.info` | `network` | Metadaten einer GGUF-Datei, lokal oder auf Hugging Face per HTTP-Range |
 | `models.fit` | `network` | passt das Modell bei `context_length` und `kv`? Ampel mit Grund, auch „nicht abschätzbar“ |
@@ -126,6 +126,8 @@ Befehle (über `run_command` oder `batch`):
 | `hub.files` | `network` | GGUF-Varianten eines Repos mit Hardware-Ampel |
 | `chat.send` | `load` | ein lokales Modell antworten lassen |
 | `bench.run` | `load` | Prompt- und Generierungstempo je Kontextlänge messen |
+| `web.search` | `network` | Websuche über die lokale SearXNG-Instanz (nur mit `LLMCRAFT_SEARXNG`) |
+| `web.fetch` | `network` | Seite abgesichert abrufen und als Text liefern (nur mit `LLMCRAFT_WEB_FETCH=1`) |
 
 Schickt der Client bei `tools/call` ein `_meta.progressToken` mit, melden lange Befehle Fortschritt über `notifications/progress`: `models.pull` die übertragenen Bytes samt Gesamtgröße, `chat.send` Phasen (lädt Modell, liest Prompt, schreibt) und erzeugte Textstücke. `notifications/cancelled` bricht einen laufenden oder noch wartenden Aufruf ab; er bekommt dann keine Antwort. Ein abgebrochener `models.pull` setzt beim nächsten Aufruf an derselben Stelle fort.
 
@@ -136,6 +138,16 @@ Einbinden, z. B. in Claude Code:
 ```powershell
 claude mcp add llmcraft -- C:\Pfad\zu\llmcraft-mcp.exe
 ```
+
+## Web-Recherche
+
+Websuche und Seitenabruf (Crate `llmc-web`) sind standardmäßig aus. Die Befehle `web.search` und `web.fetch` lehnen dann mit Grund ab.
+
+* **Suche** (`web.search`): über eine lokale [SearXNG](https://docs.searxng.org/)-Instanz, deren Adresse in `LLMCRAFT_SEARXNG` steht. LLM Craft nutzt deren JSON-API; in der `settings.yml` von SearXNG muss dafür `json` unter `search.formats` stehen. Zurück kommen Titel, URL und Ausschnitt, höchstens 20 Treffer (Vorgabe 5).
+* **Seitenabruf** (`web.fetch`): nur mit `LLMCRAFT_WEB_FETCH=1`. Erlaubt sind `http` und `https`. Den Namen löst LLM Craft selbst auf und prüft **jede** aufgelöste IP. Verbunden wird dann genau mit diesen Adressen, SNI und `Host` bleiben der Name. So greift kein DNS-Rebinding zwischen Prüfung und Verbindung. Umleitungen folgt der Abruf selbst, höchstens 5, und prüft jedes Ziel neu. Gelesen werden höchstens 2 MB in höchstens 20 Sekunden. HTML wird zu schlichtem Text, ohne Skripte und Stile. Ein System-Proxy wird nicht benutzt.
+* **Gesperrt** sind Loopback, private Netze (RFC 1918), Link-Local, Cloud-Metadaten (`169.254.169.254`, `fd00:ec2::254`), `100.64.0.0/10` (CGNAT/Tailscale), Multicast, unspezifizierte, reservierte und Dokumentationsadressen, IPv6-ULA, IPv6-Link-Local sowie IPv6-Adressen, die eine gesperrte IPv4-Adresse einbetten (gemappt, NAT64, 6to4).
+
+`doctor` zeigt im Abschnitt „Recherche“, ob SearXNG gesetzt und erreichbar ist und ob der Seitenabruf freigegeben ist. Die Freigabe jedes einzelnen Aufrufs durch den Nutzer kommt mit der Agent-Schleife.
 
 ## Backends
 
@@ -205,6 +217,8 @@ Hinweis für Windows: Ein geladenes Modell ist als Datei gesperrt und lässt sic
 | `LLMCRAFT_NO_SIMD` | gesetzt: eigene Engine ohne AVX2-/NEON-Kern (zur Fehlersuche) |
 | `RAYON_NUM_THREADS` | Rechen-Threads der eigenen Engine (Vorgabe: alle Kerne) |
 | `HF_TOKEN` | Token für geschützte Hugging-Face-Repos |
+| `LLMCRAFT_SEARXNG` | Adresse einer lokalen SearXNG-Instanz für `web.search`, z. B. `http://localhost:8888` (ohne: Websuche aus) |
+| `LLMCRAFT_WEB_FETCH` | `1`: Seitenabruf `web.fetch` freigeben (Vorgabe: aus) |
 | `OLLAMA_HOST`, `LMSTUDIO_URL` | Adressen der Fremd-Backends |
 | `NO_COLOR` | Farben abschalten |
 
@@ -219,6 +233,7 @@ Hinweis für Windows: Ein geladenes Modell ist als Datei gesperrt und lässt sic
 | `llmc-infer` | die eigene Inferenz-Engine: GGUF laden, Tokenizer, Chat-Vorlagen, Transformer, Sampling |
 | `llmc-engine` | Backends `llmcraft` (eigene Engine), optional `llamacpp`, `ollama`, `lmstudio` hinter einem Trait, Herzschlag bei Stille |
 | `llmc-commands` | Befehlsregister: jede Aktion ist ein Befehl (typisiert und als JSON) |
+| `llmc-web` | Web-Recherche: Suche über SearXNG, abgesicherter Seitenabruf mit IP-Prüfung |
 | `llmc-mcp` | `llmcraft-mcp`, MCP-Server über stdio |
 | `llmc-cli` | `llmcraft-cli` |
 | `llmc-app` | `llmcraft`, die Desktop-App auf dem Craft-Framework |

@@ -12,6 +12,7 @@ llmc-engine.workspace = true
 llmc-gguf.workspace = true
 llmc-hub.workspace = true
 llmc-hw.workspace = true
+llmc-web.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

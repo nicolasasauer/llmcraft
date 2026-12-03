@@ -26,6 +26,7 @@ mod pull;
 mod residency;
 pub mod schema;
 pub mod target;
+mod web;
 
 pub use bench::{bench, BenchArgs, BenchPoint, BenchReport, BenchRun, Stat};
 pub use chat::{chat, ChatArgs, ChatResult};
@@ -37,6 +38,7 @@ pub use links::{links, Links, LinksArgs};
 pub use models::{models, ModelsArgs};
 pub use pull::{pull, Checksum, PullArgs, PullResult, PulledFile};
 pub use residency::{load, pin, unload, unpin, LoadArgs, LoadResult, ModelArgs, PinResult, UnloadResult};
+pub use web::{web_fetch, web_fetch_with, web_search, web_search_with, WebFetchArgs, WebSearchArgs};
 pub use tokio_util::sync::CancellationToken;
 
 use async_trait::async_trait;
@@ -261,6 +263,8 @@ impl Registry {
         r.add(Box::new(residency::PinCmd));
         r.add(Box::new(residency::UnpinCmd));
         r.add(Box::new(bench::Cmd));
+        r.add(Box::new(web::SearchCmd));
+        r.add(Box::new(web::FetchCmd));
         r
     }
 

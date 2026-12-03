@@ -17,6 +17,7 @@ llmc-hw.workspace = true
 llmc-hub.workspace = true
 llmc-engine.workspace = true
 llmc-commands.workspace = true
+llmc-web.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true

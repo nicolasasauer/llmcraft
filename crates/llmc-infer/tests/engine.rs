@@ -140,12 +140,12 @@ fn session_reuses_the_cache() {
     let mut s = Session::load(&file.0, 4096).unwrap();
     assert_eq!(s.context(), common::CTX as usize, "Kontext wird auf die Trainingslänge begrenzt");
 
-    let first = [Msg { role: Role::User, content: "abc" }];
+    let first = [Msg::new(Role::User, "abc")];
     let (a1, st1) = answer(&mut s, &first, &greedy(6));
     assert_eq!(st1.reused_tokens, 0);
     assert_eq!((st1.completion_tokens, st1.stop), (6, StopReason::Length));
 
-    let second = [first[0].clone_msg(), Msg { role: Role::Assistant, content: &a1 }, Msg { role: Role::User, content: "xyz" }];
+    let second = [first[0].clone_msg(), Msg::new(Role::Assistant, &a1), Msg::new(Role::User, "xyz")];
     let (a2, st2) = answer(&mut s, &second, &greedy(6));
     assert!(st2.reused_tokens >= st1.prompt_tokens, "Präfix wiederverwendet: {} von {}", st2.reused_tokens, st2.prompt_tokens);
 
@@ -162,7 +162,7 @@ fn prompt_can_be_cancelled() {
     let file = TempFile::new("model.gguf", &tiny_model("llama", Faults::default()));
     let mut s = Session::load(&file.0, 128).unwrap();
     let long = "abcdefghij".repeat(9);
-    let msgs = [Msg { role: Role::User, content: &long }];
+    let msgs = [Msg::new(Role::User, &long)];
     let mut seen = 0;
     let stats = s
         .chat(&msgs, &greedy(4), |ev| {
@@ -182,10 +182,10 @@ fn context_limits_are_reported() {
     let file = TempFile::new("model.gguf", &tiny_model("llama", Faults { ctx: Some(32), ..Default::default() }));
     let mut s = Session::load(&file.0, 32).unwrap();
     let long = "abcdefghij".repeat(5);
-    let err = s.chat(&[Msg { role: Role::User, content: &long }], &greedy(4), |_| true).unwrap_err();
+    let err = s.chat(&[Msg::new(Role::User, &long)], &greedy(4), |_| true).unwrap_err();
     assert!(err.contains("Kontext"), "{err}");
     // Ein kurzer Prompt füllt den Kontext bis zum Rand und endet dann sauber.
-    let (_, st) = answer(&mut s, &[Msg { role: Role::User, content: "ab" }], &greedy(1000));
+    let (_, st) = answer(&mut s, &[Msg::new(Role::User, "ab")], &greedy(1000));
     assert!(matches!(st.stop, StopReason::ContextFull | StopReason::Stop), "{:?}", st.stop);
     assert!(st.prompt_tokens + st.completion_tokens <= 32);
 }
@@ -196,6 +196,106 @@ trait CloneMsg<'a> {
 
 impl<'a> CloneMsg<'a> for Msg<'a> {
     fn clone_msg(&self) -> Msg<'a> {
-        Msg { role: self.role, content: self.content }
+        Msg::new(self.role, self.content)
     }
+}
+
+/// Die Zustände, aus denen die Embeddings entstehen, sind genau die, aus denen
+/// die (gegen llama.cpp geprüften) Logits entstehen: Zustand mal Ausgabematrix
+/// ergibt die Logits.
+#[test]
+fn hidden_states_give_the_logits() {
+    for variant in VARIANTS {
+        let (model, _file) = load(variant);
+        if model.cfg.final_softcap.is_some() {
+            continue; // Gemma 2 deckelt die Logits danach noch
+        }
+        let (nv, d) = (model.cfg.n_vocab, model.cfg.n_embd);
+        let tokens = golden_tokens(nv);
+        let hidden = model.hidden(&tokens, &mut model.new_cache(64)).unwrap();
+        assert_eq!(hidden.len(), tokens.len() * d);
+        let logits = model.forward(&tokens, &mut model.new_cache(64), true).unwrap();
+
+        let out = model.file.tensors.get("output.weight").or_else(|| model.file.tensors.get("token_embd.weight")).unwrap();
+        let mut w = vec![0f32; nv * d];
+        llmc_infer::quant::dequantize_row(out.ty, model.file.data(out), &mut w);
+        let mut mine = Vec::with_capacity(tokens.len() * nv);
+        for h in hidden.chunks_exact(d) {
+            mine.extend(w.chunks_exact(d).map(|row| row.iter().zip(h).map(|(a, b)| a * b).sum::<f32>()));
+        }
+        let (cos, worst) = compare(&mine, &logits, nv);
+        assert!(cos > 0.9999 && worst < 0.01, "{variant}: cos={cos} Δ={worst}");
+    }
+}
+
+fn embed_model(variant: &str, pooling: Option<u32>, causal: Option<bool>) -> TempFile {
+    TempFile::new("embed.gguf", &tiny_model(variant, Faults { pooling, causal, add_eos: true, ..Default::default() }))
+}
+
+/// Ein Decoder-Embedding-Modell (wie Qwen3-Embedding: Last-Token-Pooling, EOS
+/// am Ende) liefert einen normierten Vektor aus dem letzten Zustand.
+#[test]
+fn embeddings_from_a_decoder() {
+    let file = embed_model("qwen3", Some(3), None);
+    let s = Session::load(&file.0, 128).unwrap();
+    assert_eq!(s.pooling(), Ok(llmc_infer::Pooling::Last));
+    let tokens = s.embed_tokens("abc");
+    assert_eq!(tokens.first(), Some(&1), "BOS vorn");
+    assert_eq!(tokens.last(), Some(&2), "EOS hinten, weil das Modell es will");
+
+    let e = s.embed("abc").unwrap();
+    assert_eq!(e.tokens, tokens.len());
+    assert_eq!(e.vector.len(), s.model.cfg.n_embd);
+    let len: f32 = e.vector.iter().map(|x| x * x).sum::<f32>().sqrt();
+    assert!((len - 1.0).abs() < 1e-5, "Länge {len}");
+
+    // Von Hand: letzter Zustand, normiert.
+    let d = s.model.cfg.n_embd;
+    let hidden = s.model.hidden(&tokens, &mut s.model.new_cache(tokens.len())).unwrap();
+    let mut want = hidden[hidden.len() - d..].to_vec();
+    llmc_infer::embed::l2_normalize(&mut want);
+    let diff = e.vector.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+    assert!(diff < 1e-6, "{diff}");
+
+    // Gleicher Text, gleicher Vektor; anderer Text, anderer Vektor.
+    assert_eq!(s.embed("abc").unwrap().vector, e.vector);
+    assert_ne!(s.embed("xyz").unwrap().vector, e.vector);
+    // Zu lang für den Kontext: mit Grund abgelehnt.
+    let long = "ab ".repeat(200);
+    assert!(s.embed(&long).unwrap_err().contains("Kontext"));
+}
+
+#[test]
+fn mean_and_cls_pooling() {
+    for (p, name) in [(1, "mean"), (2, "cls")] {
+        let file = embed_model("llama", Some(p), None);
+        let s = Session::load(&file.0, 128).unwrap();
+        assert_eq!(s.pooling().unwrap().as_str(), name);
+        let tokens = s.embed_tokens("hallo welt");
+        let d = s.model.cfg.n_embd;
+        let hidden = s.model.hidden(&tokens, &mut s.model.new_cache(tokens.len())).unwrap();
+        let mut want = llmc_infer::embed::pool(&hidden, d, s.pooling().unwrap());
+        llmc_infer::embed::l2_normalize(&mut want);
+        assert_eq!(s.embed("hallo welt").unwrap().vector, want);
+    }
+}
+
+/// Chat-Modelle, Reranker, bidirektionale Modelle und Encoder werden mit Grund abgelehnt.
+#[test]
+fn non_embedding_models_are_rejected() {
+    let chat = TempFile::new("chat.gguf", &tiny_model("qwen3", Faults::default()));
+    let s = Session::load(&chat.0, 128).unwrap();
+    assert!(s.embed("x").unwrap_err().contains("pooling_type fehlt"));
+
+    let rank = embed_model("qwen3", Some(4), None);
+    assert!(Session::load(&rank.0, 128).unwrap().embed("x").unwrap_err().contains("Reranker"));
+    let none = embed_model("qwen3", Some(0), None);
+    assert!(Session::load(&none.0, 128).unwrap().embed("x").unwrap_err().contains("none"));
+    let bidi = embed_model("qwen2", Some(1), Some(false));
+    assert!(Session::load(&bidi.0, 128).unwrap().embed("x").unwrap_err().contains("bidirektional"));
+
+    let h = llmc_gguf::read_header_from_file(&chat.0).unwrap().unwrap();
+    assert!(llmc_infer::check_support(&h).is_ok());
+    assert!(llmc_infer::embed::encoder_reason("nomic-bert").contains("Encoder"));
+    assert!(llmc_infer::embed::is_encoder_arch("bert"));
 }

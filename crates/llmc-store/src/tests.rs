@@ -46,7 +46,7 @@ fn question_is_saved_before_the_answer() {
     assert_eq!(msgs[0].status, Status::Complete);
     assert_eq!(s.chat(chat).unwrap().unwrap().title, "Wie hoch ist die Zugspitze?");
 
-    let a = s.begin_answer(chat, q, "llmcraft/qwen").unwrap();
+    let a = s.begin_answer(chat, q, "llmcraft/qwen", &RequestSettings::default()).unwrap();
     let msgs = s.messages(chat).unwrap();
     assert_eq!(msgs[1].id, a);
     assert_eq!(msgs[1].parent_id, Some(q));
@@ -64,7 +64,7 @@ fn writer_flushes_while_streaming_and_keeps_reasoning_apart() {
     let s = mem();
     let chat = s.create_chat("m", None).unwrap();
     let q = s.add_user_message(chat, "Hallo").unwrap();
-    let a = s.begin_answer(chat, q, "m").unwrap();
+    let a = s.begin_answer(chat, q, "m", &RequestSettings::default()).unwrap();
     let mut w = AnswerWriter::with_interval(s.clone(), a, Duration::ZERO);
 
     w.on_event(&Event::Reasoning { text: "Erst überlegen. ".into() });
@@ -97,7 +97,7 @@ fn writer_throttles_to_the_interval() {
     let s = mem();
     let chat = s.create_chat("m", None).unwrap();
     let q = s.add_user_message(chat, "x").unwrap();
-    let a = s.begin_answer(chat, q, "m").unwrap();
+    let a = s.begin_answer(chat, q, "m", &RequestSettings::default()).unwrap();
     let mut w = AnswerWriter::with_interval(s.clone(), a, Duration::from_secs(3600));
     w.on_event(&Event::Delta { text: "noch nicht".into() });
     assert_eq!(s.message(a).unwrap().unwrap().content, "");
@@ -110,7 +110,7 @@ fn error_is_saved_with_reason_and_partial_text() {
     let s = mem();
     let chat = s.create_chat("m", None).unwrap();
     let q = s.add_user_message(chat, "x").unwrap();
-    let a = s.begin_answer(chat, q, "m").unwrap();
+    let a = s.begin_answer(chat, q, "m", &RequestSettings::default()).unwrap();
     let mut w = AnswerWriter::with_interval(s.clone(), a, Duration::ZERO);
     w.on_event(&Event::Delta { text: "halb".into() });
     w.on_event(&Event::Error { message: "Backend nicht erreichbar".into() });
@@ -131,7 +131,7 @@ fn dropped_writer_marks_cancelled() {
     let s = mem();
     let chat = s.create_chat("m", None).unwrap();
     let q = s.add_user_message(chat, "x").unwrap();
-    let a = s.begin_answer(chat, q, "m").unwrap();
+    let a = s.begin_answer(chat, q, "m", &RequestSettings::default()).unwrap();
     {
         let mut w = AnswerWriter::with_interval(s.clone(), a, Duration::from_secs(3600));
         w.on_event(&Event::Delta { text: "bis hier".into() });
@@ -148,7 +148,7 @@ fn hanging_answers_become_interrupted_on_start() {
         let s = Arc::new(Store::open(&db.0).unwrap());
         let chat = s.create_chat("m", None).unwrap();
         let q = s.add_user_message(chat, "Erzähl was").unwrap();
-        let a = s.begin_answer(chat, q, "m").unwrap();
+        let a = s.begin_answer(chat, q, "m", &RequestSettings::default()).unwrap();
         let mut w = AnswerWriter::with_interval(s.clone(), a, Duration::ZERO);
         w.on_event(&Event::Reasoning { text: "hm".into() });
         w.on_event(&Event::Delta { text: "Es war einmal".into() });
@@ -175,7 +175,7 @@ fn hanging_answers_become_interrupted_on_start() {
     assert!(s.delete_message(a).unwrap());
     let q = s.head(chat).unwrap().unwrap();
     assert_eq!(s.prompt_history(chat).unwrap().len(), 1);
-    let a2 = s.begin_answer(chat, q, "m").unwrap();
+    let a2 = s.begin_answer(chat, q, "m", &RequestSettings::default()).unwrap();
     assert_eq!(s.messages(chat).unwrap().last().unwrap().id, a2);
 }
 
@@ -184,7 +184,7 @@ fn late_writer_heals_a_premature_interrupt() {
     let s = mem();
     let chat = s.create_chat("m", None).unwrap();
     let q = s.add_user_message(chat, "x").unwrap();
-    let a = s.begin_answer(chat, q, "m").unwrap();
+    let a = s.begin_answer(chat, q, "m", &RequestSettings::default()).unwrap();
     let mut w = AnswerWriter::with_interval(s.clone(), a, Duration::ZERO);
     s.recover_interrupted_older_than(Duration::ZERO).unwrap();
     w.on_event(&Event::Delta { text: "weiter".into() });
@@ -220,7 +220,7 @@ fn conversation_continues_after_reopen() {
         let s = Arc::new(Store::open(&db.0).unwrap());
         let chat = s.create_chat("m", None).unwrap();
         let q = s.add_user_message(chat, "eins").unwrap();
-        let a = s.begin_answer(chat, q, "m").unwrap();
+        let a = s.begin_answer(chat, q, "m", &RequestSettings::default()).unwrap();
         let mut w = AnswerWriter::new(s.clone(), a);
         w.on_event(&Event::Delta { text: "zwei".into() });
         w.on_event(&Event::Done { metrics: metrics() });
@@ -231,4 +231,114 @@ fn conversation_continues_after_reopen() {
     s.add_user_message(chat, "drei").unwrap();
     let hist: Vec<String> = s.prompt_history(chat).unwrap().into_iter().map(|m| m.content).collect();
     assert_eq!(hist, ["knapp", "eins", "zwei", "drei"]);
+}
+
+#[test]
+fn tool_calls_and_results_round_trip() {
+    use llmc_core::ToolCall;
+    let s = mem();
+    let chat = s.create_chat("m", None).unwrap();
+    let q = s.add_user_message(chat, "Wie spät ist es?").unwrap();
+    let a = s.begin_answer(chat, q, "m", &RequestSettings::default()).unwrap();
+    let call = ToolCall { id: "c1".into(), name: "uhrzeit".into(), arguments: r#"{"zone":"Europe/Berlin"}"#.into() };
+    let mut w = AnswerWriter::with_interval(s.clone(), a, Duration::ZERO);
+    w.on_event(&Event::ToolCall { call: call.clone() });
+    // Schon während des Streams gespeichert.
+    assert_eq!(s.message(a).unwrap().unwrap().tool_calls, vec![call.clone()]);
+    // Ergebnisse sind eigene Nachrichten, nicht Teil der Antwort.
+    w.on_event(&Event::ToolResult { call_id: "c1".into(), content: "12:00".into(), is_error: false });
+    w.on_event(&Event::Done { metrics: metrics() });
+    let t = s.add_tool_result(chat, "c1", "12:00", false).unwrap();
+    let bad = s.add_tool_result(chat, "c2", "Zeitzone unbekannt", true).unwrap();
+
+    let msgs = s.messages(chat).unwrap();
+    assert_eq!(msgs.len(), 4);
+    assert_eq!(msgs[1].tool_calls, vec![call.clone()]);
+    assert_eq!(msgs[2].id, t);
+    assert_eq!(msgs[2].role, Role::Tool);
+    assert_eq!(msgs[2].parent_id, Some(a));
+    assert_eq!(msgs[2].tool_call_id.as_deref(), Some("c1"));
+    assert_eq!(msgs[3].id, bad);
+    assert_eq!(msgs[3].status, Status::Error);
+
+    let hist = s.prompt_history(chat).unwrap();
+    assert_eq!(hist.len(), 4);
+    assert_eq!(hist[1].role, Role::Assistant);
+    assert_eq!(hist[1].tool_calls, vec![call]);
+    assert_eq!(hist[2].role, Role::Tool);
+    assert_eq!(hist[2].tool_call_id.as_deref(), Some("c1"));
+    assert_eq!(hist[2].content, "12:00");
+    assert_eq!(hist[3].content, "Zeitzone unbekannt", "auch der Grund eines gescheiterten Tools geht ans Modell");
+}
+
+#[test]
+fn request_settings_are_kept_per_answer() {
+    use llmc_core::{GpuMode, LoadOptions, Sampling};
+    let s = mem();
+    let chat = s.create_chat("m", None).unwrap();
+    let q = s.add_user_message(chat, "x").unwrap();
+    let settings = RequestSettings {
+        sampling: Sampling {
+            temperature: Some(0.3),
+            top_p: Some(0.9),
+            top_k: Some(40),
+            min_p: Some(0.05),
+            repeat_penalty: Some(1.1),
+            repeat_last_n: Some(64),
+            max_tokens: Some(256),
+            seed: Some(7),
+            stop: vec!["###".into()],
+        },
+        load: LoadOptions { context_length: Some(8192), gpu: GpuMode::Max, keep_alive: Some(600) },
+        think: Some(false),
+    };
+    let a = s.begin_answer(chat, q, "m", &settings).unwrap();
+    let back = s.message(a).unwrap().unwrap().settings.expect("Einstellungen gespeichert");
+    assert_eq!(serde_json::to_value(&back).unwrap(), serde_json::to_value(&settings).unwrap());
+    assert_eq!(back.sampling.top_k, Some(40));
+    assert_eq!(back.load.keep_alive, Some(600));
+    // Fragen haben keine Einstellungen.
+    assert!(s.message(q).unwrap().unwrap().settings.is_none());
+}
+
+#[test]
+fn version_1_database_is_migrated() {
+    let db = TempDb::new("migration");
+    {
+        // So hat Schema 1 die Datei hinterlassen.
+        let c = rusqlite::Connection::open(&db.0).unwrap();
+        c.execute_batch(SCHEMA).unwrap();
+        c.pragma_update(None, "user_version", 1).unwrap();
+        c.execute_batch(
+            "INSERT INTO chats (id, title, model, created_at, updated_at) VALUES (1, 'alt', 'a/b', 1, 1);
+             INSERT INTO messages (id, chat_id, role, content, status, created_at, updated_at)
+                 VALUES (1, 1, 'user', 'Hallo', 'complete', 1, 1);
+             INSERT INTO messages (id, chat_id, parent_id, role, content, status, metrics, model, created_at, updated_at)
+                 VALUES (2, 1, 1, 'assistant', 'Hi', 'complete', NULL, 'a/b', 1, 1);",
+        )
+        .unwrap();
+    }
+    let s = Store::open(&db.0).unwrap();
+    assert_eq!(s.schema_version().unwrap(), SCHEMA_VERSION);
+    let msgs = s.messages(1).unwrap();
+    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs[1].content, "Hi");
+    assert!(msgs[1].tool_calls.is_empty());
+    assert!(msgs[1].settings.is_none());
+    // Nach der Migration lässt sich mit den neuen Spalten weiterschreiben.
+    let t = s.add_tool_result(1, "c1", "ok", false).unwrap();
+    assert_eq!(s.message(t).unwrap().unwrap().tool_call_id.as_deref(), Some("c1"));
+    drop(s);
+    // Zweites Öffnen: nichts mehr zu tun.
+    assert_eq!(Store::open(&db.0).unwrap().schema_version().unwrap(), SCHEMA_VERSION);
+}
+
+#[test]
+fn newer_schema_is_refused() {
+    let db = TempDb::new("newer");
+    {
+        let c = rusqlite::Connection::open(&db.0).unwrap();
+        c.pragma_update(None, "user_version", SCHEMA_VERSION + 1).unwrap();
+    }
+    assert!(matches!(Store::open(&db.0), Err(StoreError::NewerSchema { .. })));
 }

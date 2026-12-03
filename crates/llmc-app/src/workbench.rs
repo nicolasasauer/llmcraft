@@ -19,7 +19,7 @@ use egui::Ui;
 use futures_util::StreamExt;
 use llmc_core::{ChatRequest, Event, GpuMode, LoadOptions, Metrics, Phase, Role, Sampling};
 use llmc_engine::ModelEntry;
-use llmc_store::{AnswerWriter, ChatId, ChatSummary, MessageId, Status, Store, StoredMessage};
+use llmc_store::{AnswerWriter, ChatId, ChatSummary, MessageId, RequestSettings, Status, Store, StoredMessage};
 use std::sync::Arc;
 
 /// Live-Stand der laufenden Antwort für die Anzeige. Gespeichert wird
@@ -66,6 +66,13 @@ pub struct Workbench {
     turn: Option<Running>,
     system_prompt: String,
     temperature: f64,
+    /// Eigene Sampling-Werte statt der Vorgaben des Backends.
+    custom_sampling: bool,
+    top_p: f64,
+    top_k: f64,
+    min_p: f64,
+    repeat_penalty: f64,
+    repeat_last_n: f64,
     ctx_len: u32,
     gpu: GpuMode,
     think: Think,
@@ -98,6 +105,13 @@ impl Workbench {
             turn: None,
             system_prompt: String::new(),
             temperature: 0.7,
+            // Startwerte wie bei llama.cpp; gesendet nur mit „eigene Werte“.
+            custom_sampling: false,
+            top_p: 0.95,
+            top_k: 40.0,
+            min_p: 0.05,
+            repeat_penalty: 1.0,
+            repeat_last_n: 64.0,
             ctx_len: 0,
             gpu: GpuMode::Auto,
             think: Think::Auto,
@@ -351,6 +365,8 @@ impl Workbench {
         Text::new(format!("Temperatur: {:.2}", self.temperature)).role(craft::theme::TypeRole::Label).show(ui);
         Slider::new(Bind::bound(&mut self.temperature), 0.0..=2.0).show(ui);
         ui.add_space(8.0);
+        self.sampling_controls(ui);
+        ui.add_space(8.0);
         let ctx_entries: Vec<Entry<u32>> =
             CONTEXTS.iter().map(|&c| Entry::new(c, if c == 0 { "Vorgabe".to_string() } else { format!("{c} Tokens") })).collect();
         Text::new("Kontext").role(craft::theme::TypeRole::Label).show(ui);
@@ -371,6 +387,47 @@ impl Workbench {
             ui.add_space(8.0);
             Notice::new(Tone::Info, "Die eigene Engine rechnet derzeit auf der CPU.").show(ui);
         }
+    }
+
+    /// top-p, top-k, min-p und Wiederholungsstrafe; eingeklappt hinter „Vorgabe des Backends“.
+    fn sampling_controls(&mut self, ui: &mut Ui) {
+        let entries = [Entry::new(false, "Vorgabe des Backends"), Entry::new(true, "eigene Werte")];
+        Text::new("Sampling").role(craft::theme::TypeRole::Label).show(ui);
+        Select::new("Sampling", Bind::bound(&mut self.custom_sampling), &entries).show(ui);
+        if !self.custom_sampling {
+            return;
+        }
+        let label = |ui: &mut Ui, t: String| Text::new(t).role(craft::theme::TypeRole::Label).show(ui);
+        label(ui, format!("top-p: {:.2}", self.top_p));
+        Slider::new(Bind::bound(&mut self.top_p), 0.0..=1.0).step(0.01).show(ui);
+        label(ui, if self.top_k == 0.0 { "top-k: aus".into() } else { format!("top-k: {}", self.top_k as u32) });
+        Slider::new(Bind::bound(&mut self.top_k), 0.0..=200.0).step(1.0).show(ui);
+        let lmstudio = self.model.starts_with("lmstudio/");
+        if !lmstudio {
+            label(ui, format!("min-p: {:.2}", self.min_p));
+            Slider::new(Bind::bound(&mut self.min_p), 0.0..=0.5).step(0.01).show(ui);
+        }
+        label(ui, if self.repeat_penalty == 1.0 { "Wiederholungsstrafe: aus".into() } else { format!("Wiederholungsstrafe: {:.2}", self.repeat_penalty) });
+        Slider::new(Bind::bound(&mut self.repeat_penalty), 0.5..=2.0).step(0.01).show(ui);
+        if !lmstudio {
+            label(ui, format!("Strafe gilt für die letzten {} Tokens", self.repeat_last_n as u32));
+            Slider::new(Bind::bound(&mut self.repeat_last_n), 0.0..=512.0).step(8.0).show(ui);
+        } else {
+            Notice::new(Tone::Info, "LM Studio kennt weder min-p noch ein Fenster für die Strafe; beides wird nicht gesendet.").show(ui);
+        }
+    }
+
+    fn sampling(&self) -> Sampling {
+        let mut s = Sampling { temperature: Some(self.temperature as f32), ..Default::default() };
+        if self.custom_sampling {
+            let lmstudio = self.model.starts_with("lmstudio/");
+            s.top_p = Some(self.top_p as f32);
+            s.top_k = Some(self.top_k.round() as u32);
+            s.min_p = (!lmstudio).then_some(self.min_p as f32);
+            s.repeat_penalty = Some(self.repeat_penalty as f32);
+            s.repeat_last_n = (!lmstudio).then_some(self.repeat_last_n.round() as u32);
+        }
+        s
     }
 
     /// Ist die Antwort fertig, steht sie schon in der Datenbank: neu lesen.
@@ -448,7 +505,20 @@ impl Workbench {
 
     /// Legt die Antwort auf `question` an und startet den Stream.
     fn start_answer(&mut self, chat: ChatId, question: MessageId, entry: ModelEntry) {
-        let prepared = self.store.prompt_history(chat).and_then(|h| Ok((h, self.store.begin_answer(chat, question, &self.model)?)));
+        // Sampling, Ladeoptionen und Denkschritte stehen bei der Antwort.
+        let settings = RequestSettings {
+            sampling: self.sampling(),
+            load: LoadOptions { context_length: (self.ctx_len > 0).then_some(self.ctx_len), gpu: self.gpu, keep_alive: None },
+            think: match self.think {
+                Think::Auto => None,
+                Think::On => Some(true),
+                Think::Off => Some(false),
+            },
+        };
+        let prepared = self
+            .store
+            .prompt_history(chat)
+            .and_then(|h| Ok((h, self.store.begin_answer(chat, question, &self.model, &settings)?)));
         let (history, answer) = match prepared {
             Ok(p) => p,
             Err(e) => {
@@ -460,13 +530,10 @@ impl Workbench {
         let req = ChatRequest {
             model: entry.id.clone(),
             messages: history,
-            sampling: Sampling { temperature: Some(self.temperature as f32), ..Default::default() },
-            load: LoadOptions { context_length: (self.ctx_len > 0).then_some(self.ctx_len), gpu: self.gpu },
-            think: match self.think {
-                Think::Auto => None,
-                Think::On => Some(true),
-                Think::Off => Some(false),
-            },
+            sampling: settings.sampling,
+            load: settings.load,
+            think: settings.think,
+            tools: Vec::new(),
         };
 
         let turn: Shared<Turn> = Shared::default();
@@ -490,6 +557,8 @@ impl Workbench {
                         t.save_error = writer.write_error().map(str::to_string);
                         t.done = true;
                     }
+                    // Die Werkbank schickt (noch) keine Tools mit.
+                    Event::ToolCall { .. } | Event::ToolResult { .. } | Event::ApprovalNeeded { .. } => {}
                 }
                 drop(t);
                 ctx.request_repaint();
@@ -526,6 +595,12 @@ fn stored_message(ui: &mut Ui, m: &StoredMessage) {
         Status::Error => Some((Tone::Bad, reason())),
     };
     message(ui, m.role, &m.content, &m.reasoning, m.metrics.as_ref(), notice);
+    for c in &m.tool_calls {
+        Text::new(format!("ruft Tool {} auf: {}", c.name, c.arguments))
+            .shade(craft::ui::display::Shade::Muted)
+            .role(craft::theme::TypeRole::Caption)
+            .show(ui);
+    }
 }
 
 fn message(ui: &mut Ui, role: Role, text: &str, reasoning: &str, metrics: Option<&Metrics>, notice: Option<(Tone, String)>) {
@@ -534,6 +609,7 @@ fn message(ui: &mut Ui, role: Role, text: &str, reasoning: &str, metrics: Option
         Role::User => "Du",
         Role::Assistant => "Modell",
         Role::System => "System",
+        Role::Tool => "Tool",
     };
     Text::new(who).role(craft::theme::TypeRole::SectionCaption).show(ui);
     if !reasoning.is_empty() {

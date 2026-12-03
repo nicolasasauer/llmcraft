@@ -13,7 +13,7 @@ use clap::Args;
 use futures_util::StreamExt;
 use llmc_core::{ChatMessage, ChatRequest, Event, GpuMode, LoadOptions, Metrics, Phase, Role, Sampling};
 use llmc_engine::{Engine, ModelEntry};
-use llmc_store::{AnswerWriter, ChatId, Status, Store};
+use llmc_store::{AnswerWriter, ChatId, RequestSettings, Status, Store};
 use std::io::{IsTerminal, Read, Write};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -38,6 +38,18 @@ pub struct RunArgs {
     pub temperature: Option<f32>,
     #[arg(long)]
     pub top_p: Option<f32>,
+    /// Nur die k wahrscheinlichsten Tokens; 0 = aus
+    #[arg(long)]
+    pub top_k: Option<u32>,
+    /// Mindestanteil an der höchsten Wahrscheinlichkeit; 0 = aus
+    #[arg(long)]
+    pub min_p: Option<f32>,
+    /// Wiederholungsstrafe; 1 = aus
+    #[arg(long)]
+    pub repeat_penalty: Option<f32>,
+    /// Fenster der Wiederholungsstrafe in Tokens
+    #[arg(long)]
+    pub repeat_last_n: Option<u32>,
     #[arg(long)]
     pub max_tokens: Option<u32>,
     #[arg(long)]
@@ -59,7 +71,7 @@ pub struct RunArgs {
     pub hide_reasoning: bool,
 }
 
-fn parse_gpu(s: &str) -> Result<GpuMode, String> {
+pub(crate) fn parse_gpu(s: &str) -> Result<GpuMode, String> {
     match s {
         "auto" => Ok(GpuMode::Auto),
         "max" => Ok(GpuMode::Max),
@@ -82,6 +94,7 @@ fn parse_chat(s: &str) -> Result<ChatSel, String> {
 }
 
 pub async fn run(args: RunArgs, json: bool) -> Result<i32> {
+    sampling(&args).validate().map_err(|e| anyhow!(e))?;
     // Gespeicherten Chat zuerst prüfen: sein Modell gilt, wenn keins genannt ist.
     let saved = match args.chat {
         None => None,
@@ -138,6 +151,36 @@ fn open_conv(saved: Option<(Arc<Store>, Option<llmc_store::Chat>)>, model: &Mode
     Ok(Conv::Stored { store, chat: id })
 }
 
+fn sampling(args: &RunArgs) -> Sampling {
+    Sampling {
+        temperature: args.temperature,
+        top_p: args.top_p,
+        top_k: args.top_k,
+        min_p: args.min_p,
+        repeat_penalty: args.repeat_penalty,
+        repeat_last_n: args.repeat_last_n,
+        max_tokens: args.max_tokens,
+        seed: args.seed,
+        stop: Vec::new(),
+    }
+}
+
+/// Sampling, Ladeoptionen und Denkschritte einer Anfrage; im gespeicherten
+/// Chat stehen sie bei jeder Antwort.
+fn settings(args: &RunArgs) -> RequestSettings {
+    RequestSettings {
+        sampling: sampling(args),
+        load: LoadOptions { context_length: args.ctx, gpu: args.gpu, keep_alive: None },
+        think: if args.think {
+            Some(true)
+        } else if args.no_think {
+            Some(false)
+        } else {
+            None
+        },
+    }
+}
+
 /// Der Verlauf: nur im Speicher oder in der Chat-Datenbank.
 enum Conv {
     Memory(Vec<ChatMessage>),
@@ -147,7 +190,12 @@ enum Conv {
 impl Conv {
     /// Nimmt eine Frage auf und liefert die Nachrichten für die Anfrage. Im
     /// gespeicherten Chat steht die Frage danach schon in der Datenbank.
-    fn ask(&mut self, question: String, model: &ModelEntry) -> Result<(Vec<ChatMessage>, Option<AnswerWriter>)> {
+    fn ask(
+        &mut self,
+        question: String,
+        model: &ModelEntry,
+        settings: &RequestSettings,
+    ) -> Result<(Vec<ChatMessage>, Option<AnswerWriter>)> {
         match self {
             Conv::Memory(h) => {
                 h.push(ChatMessage::new(Role::User, question));
@@ -156,7 +204,7 @@ impl Conv {
             Conv::Stored { store, chat } => {
                 let q = store.add_user_message(*chat, &question)?;
                 let history = store.prompt_history(*chat)?;
-                let a = store.begin_answer(*chat, q, &model.full_name())?;
+                let a = store.begin_answer(*chat, q, &model.full_name(), settings)?;
                 Ok((history, Some(AnswerWriter::new(store.clone(), a))))
             }
         }
@@ -210,7 +258,7 @@ async fn session(engine: &Engine, model: &ModelEntry, args: &RunArgs, mut conv: 
         } else {
             p.clone()
         };
-        let (history, writer) = conv.ask(prompt, model)?;
+        let (history, writer) = conv.ask(prompt, model, &settings(args))?;
         return Ok(match turn(engine, model, args, &history, writer, json).await? {
             Some(_) => 0,
             None => 1,
@@ -221,7 +269,7 @@ async fn session(engine: &Engine, model: &ModelEntry, args: &RunArgs, mut conv: 
         // Eingabe aus einer Pipe ohne --prompt: als eine Frage behandeln.
         let mut s = String::new();
         std::io::stdin().read_to_string(&mut s)?;
-        let (history, writer) = conv.ask(s, model)?;
+        let (history, writer) = conv.ask(s, model, &settings(args))?;
         return Ok(if turn(engine, model, args, &history, writer, json).await?.is_some() { 0 } else { 1 });
     }
 
@@ -251,7 +299,7 @@ async fn session(engine: &Engine, model: &ModelEntry, args: &RunArgs, mut conv: 
             }
             _ => {}
         }
-        let (history, writer) = conv.ask(line.to_string(), model)?;
+        let (history, writer) = conv.ask(line.to_string(), model, &settings(args))?;
         let answer = turn(engine, model, args, &history, writer, json).await?;
         conv.answered(answer);
     }
@@ -283,18 +331,14 @@ async fn stream_answer(
     mut writer: Option<&mut AnswerWriter>,
     json: bool,
 ) -> Result<Option<String>> {
+    let st = settings(args);
     let req = ChatRequest {
         model: model.id.clone(),
         messages: history.to_vec(),
-        sampling: Sampling { temperature: args.temperature, top_p: args.top_p, max_tokens: args.max_tokens, seed: args.seed, stop: Vec::new() },
-        load: LoadOptions { context_length: args.ctx, gpu: args.gpu },
-        think: if args.think {
-            Some(true)
-        } else if args.no_think {
-            Some(false)
-        } else {
-            None
-        },
+        sampling: st.sampling,
+        load: st.load,
+        think: st.think,
+        tools: Vec::new(),
     };
 
     let stream = engine.chat(model, req);
@@ -370,6 +414,13 @@ async fn stream_answer(
                 }
                 answer.push_str(&text);
             }
+            Event::ToolCall { call } => {
+                started = true;
+                if !json {
+                    eprintln!("{}", ui::dim(&format!("[Tool] {}({})", call.name, call.arguments)));
+                }
+            }
+            Event::ToolResult { .. } | Event::ApprovalNeeded { .. } => {}
             Event::Done { metrics } => {
                 if !json {
                     if !answer.ends_with('\n') {

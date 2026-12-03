@@ -1,7 +1,7 @@
 //! Schreibt eine laufende Antwort fort, während der Stream läuft.
 
-use crate::{MessageId, Status, Store};
-use llmc_core::{Event, Metrics};
+use crate::{AnswerState, MessageId, Status, Store};
+use llmc_core::{Event, Metrics, ToolCall};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -20,6 +20,7 @@ pub struct AnswerWriter {
     id: MessageId,
     text: String,
     reasoning: String,
+    tool_calls: Vec<ToolCall>,
     interval: Duration,
     last_flush: Instant,
     dirty: bool,
@@ -39,6 +40,7 @@ impl AnswerWriter {
             id,
             text: String::new(),
             reasoning: String::new(),
+            tool_calls: Vec::new(),
             interval,
             last_flush: Instant::now(),
             dirty: false,
@@ -57,6 +59,15 @@ impl AnswerWriter {
 
     pub fn reasoning(&self) -> &str {
         &self.reasoning
+    }
+
+    /// Tool-Aufrufe des Modells in dieser Antwort.
+    pub fn tool_calls(&self) -> &[ToolCall] {
+        &self.tool_calls
+    }
+
+    fn state(&self) -> AnswerState<'_> {
+        AnswerState { content: &self.text, reasoning: &self.reasoning, tool_calls: &self.tool_calls }
     }
 
     /// Der erste Schreibfehler, falls einer auftrat. Die Antwort läuft
@@ -79,7 +90,14 @@ impl AnswerWriter {
             // Lebenszeichen: auch ohne neuen Text fortschreiben, damit die
             // Antwort nicht als hängengeblieben gilt.
             Event::Heartbeat => self.dirty = true,
-            Event::Status { .. } => {}
+            Event::ToolCall { call } => {
+                self.tool_calls.push(call.clone());
+                self.dirty = true;
+            }
+            // Tool-Ergebnisse sind eigene Nachrichten (`Store::add_tool_result`),
+            // die die Agent-Schleife anlegt, nicht Teil dieser Antwort; eine
+            // Freigabe-Anfrage ist ein Zustand, kein Inhalt.
+            Event::Status { .. } | Event::ToolResult { .. } | Event::ApprovalNeeded { .. } => {}
             Event::Done { metrics } => {
                 self.done(metrics);
                 return;
@@ -99,7 +117,7 @@ impl AnswerWriter {
         if self.closed {
             return;
         }
-        let r = self.store.update_answer(self.id, &self.text, &self.reasoning);
+        let r = self.store.update_answer(self.id, &self.text, &self.reasoning, &self.tool_calls);
         self.note(r);
         self.dirty = false;
         self.last_flush = Instant::now();
@@ -110,7 +128,7 @@ impl AnswerWriter {
         if self.closed {
             return;
         }
-        let r = self.store.finish_answer(self.id, &self.text, &self.reasoning, metrics);
+        let r = self.store.finish_answer(self.id, &self.state(), metrics);
         self.note(r);
         self.closed = true;
     }
@@ -120,7 +138,7 @@ impl AnswerWriter {
         if self.closed {
             return;
         }
-        let r = self.store.fail_answer(self.id, &self.text, &self.reasoning, status, reason);
+        let r = self.store.fail_answer(self.id, &self.state(), status, reason);
         self.note(r);
         self.closed = true;
     }

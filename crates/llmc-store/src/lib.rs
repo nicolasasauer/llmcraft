@@ -17,9 +17,9 @@ mod writer;
 
 pub use writer::AnswerWriter;
 
-use llmc_core::{ChatMessage, Metrics, Role};
+use llmc_core::{ChatMessage, ChatRequest, LoadOptions, Metrics, Role, Sampling, ToolCall};
 use rusqlite::{params, Connection, OptionalExtension};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -40,7 +40,7 @@ const TITLE_CHARS: usize = 60;
 pub enum StoreError {
     #[error("Chat-Datenbank: {0}")]
     Sql(#[from] rusqlite::Error),
-    #[error("Chat-Datenbank: Messwerte nicht lesbar: {0}")]
+    #[error("Chat-Datenbank: JSON-Spalte (Messwerte, Tool-Aufrufe, Einstellungen) nicht lesbar: {0}")]
     Json(#[from] serde_json::Error),
     #[error("Chat-Datenbank: Ordner {path} nicht anlegbar: {source}")]
     Dir { path: PathBuf, source: std::io::Error },
@@ -50,6 +50,8 @@ pub enum StoreError {
     NoMessage(MessageId),
     #[error("Chat-Datenbank: unbekannter Wert {0:?} in Spalte {1}")]
     BadValue(String, &'static str),
+    #[error("Chat-Datenbank stammt von einer neueren LLM-Craft-Version (Schema {found}, diese kennt {known}); bitte LLM Craft aktualisieren")]
+    NewerSchema { found: i64, known: i64 },
 }
 
 pub type Result<T> = std::result::Result<T, StoreError>;
@@ -109,8 +111,27 @@ fn parse_role(s: &str) -> Result<Role> {
         "system" => Role::System,
         "user" => Role::User,
         "assistant" => Role::Assistant,
+        "tool" => Role::Tool,
         other => return Err(StoreError::BadValue(other.into(), "role")),
     })
+}
+
+/// Die Einstellungen, mit denen eine Antwort angefragt wurde: Sampling
+/// (auch `top_k`, `min_p`, Wiederholungsstrafe), Ladeoptionen (auch
+/// `keep_alive`) und Denkschritte. Gespeichert als JSON je Antwort, damit sie
+/// verlustfrei zurückkommen, auch wenn später Felder dazukommen.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RequestSettings {
+    pub sampling: Sampling,
+    pub load: LoadOptions,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub think: Option<bool>,
+}
+
+impl RequestSettings {
+    pub fn of(req: &ChatRequest) -> Self {
+        RequestSettings { sampling: req.sampling.clone(), load: req.load.clone(), think: req.think }
+    }
 }
 
 /// Ein Chat für Listen.
@@ -153,6 +174,15 @@ pub struct StoredMessage {
     pub metrics: Option<Metrics>,
     /// Modell, das die Antwort geschrieben hat.
     pub model: Option<String>,
+    /// Nur bei Antworten: Tools, die das Modell aufgerufen hat.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCall>,
+    /// Nur bei `Role::Tool`: auf welchen Aufruf das Ergebnis antwortet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    /// Nur bei Antworten: womit sie angefragt wurde.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settings: Option<RequestSettings>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -200,7 +230,20 @@ CREATE INDEX IF NOT EXISTS messages_status ON messages(status);
 ";
 
 /// Stand des Schemas in `PRAGMA user_version`.
-const SCHEMA_VERSION: i64 = 1;
+///
+/// - 1: Chats und Nachrichten mit `parent_id`.
+/// - 2: `tool_calls` (JSON), `tool_call_id` und `settings` (JSON) je Nachricht.
+pub const SCHEMA_VERSION: i64 = 2;
+
+/// Schritte von Version `n - 1` auf `n`, der Reihe nach. Die Tabellen von
+/// Version 1 legt [`SCHEMA`] an; jede spätere Änderung kommt hier dazu und
+/// wird nie nachträglich geändert.
+const MIGRATIONS: [(i64, &str); 1] = [(
+    2,
+    "ALTER TABLE messages ADD COLUMN tool_calls TEXT;
+     ALTER TABLE messages ADD COLUMN tool_call_id TEXT;
+     ALTER TABLE messages ADD COLUMN settings TEXT;",
+)];
 
 /// Die Chat-Datenbank. Eine Verbindung hinter einem Mutex, damit Oberfläche
 /// und Hintergrundaufgaben sie teilen können (`Arc<Store>`).
@@ -235,15 +278,35 @@ impl Store {
         Self::init(Connection::open_in_memory()?)
     }
 
-    fn init(conn: Connection) -> Result<Self> {
+    fn init(mut conn: Connection) -> Result<Self> {
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        conn.execute_batch(SCHEMA)?;
-        let v: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        if v < SCHEMA_VERSION {
-            conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        let tx = conn.transaction()?;
+        let v: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if v > SCHEMA_VERSION {
+            // Eine neuere Version hat die Datei angelegt; Felder, die diese
+            // Version nicht kennt, gingen beim Schreiben verloren.
+            return Err(StoreError::NewerSchema { found: v, known: SCHEMA_VERSION });
         }
+        tx.execute_batch(SCHEMA)?;
+        // Neue Datei: Version 0, Tabellen eben als Version 1 angelegt.
+        let mut at = v.max(1);
+        for (to, sql) in MIGRATIONS {
+            if at < to {
+                tx.execute_batch(sql)?;
+                at = to;
+            }
+        }
+        if v != at {
+            tx.pragma_update(None, "user_version", at)?;
+        }
+        tx.commit()?;
         Ok(Store { conn: Mutex::new(conn) })
+    }
+
+    /// Stand des Schemas der geöffneten Datei.
+    pub fn schema_version(&self) -> Result<i64> {
+        Ok(self.conn().pragma_query_value(None, "user_version", |r| r.get(0))?)
     }
 
     fn conn(&self) -> MutexGuard<'_, Connection> {
@@ -376,14 +439,16 @@ impl Store {
         Ok(id)
     }
 
-    /// Legt die (noch leere) Antwort auf `parent` im Zustand `streaming` an.
-    pub fn begin_answer(&self, chat: ChatId, parent: MessageId, model: &str) -> Result<MessageId> {
+    /// Legt die (noch leere) Antwort auf `parent` im Zustand `streaming` an,
+    /// mit den Einstellungen, mit denen sie angefragt wird.
+    pub fn begin_answer(&self, chat: ChatId, parent: MessageId, model: &str, settings: &RequestSettings) -> Result<MessageId> {
         let now = now_ms();
+        let settings = serde_json::to_string(settings)?;
         let c = self.conn();
         c.execute(
-            "INSERT INTO messages (chat_id, parent_id, role, status, model, created_at, updated_at)
-             VALUES (?1, ?2, 'assistant', 'streaming', ?3, ?4, ?4)",
-            params![chat, parent, model, now],
+            "INSERT INTO messages (chat_id, parent_id, role, status, model, settings, created_at, updated_at)
+             VALUES (?1, ?2, 'assistant', 'streaming', ?3, ?4, ?5, ?5)",
+            params![chat, parent, model, settings, now],
         )?;
         let id = c.last_insert_rowid();
         c.execute("UPDATE chats SET updated_at = ?1 WHERE id = ?2", params![now, chat])?;
@@ -393,11 +458,13 @@ impl Store {
     /// Schreibt den bisherigen Stand einer laufenden Antwort fort. Setzt den
     /// Zustand zurück auf `streaming`, falls ein anderer Prozess die Antwort
     /// zu früh für hängengeblieben hielt.
-    pub fn update_answer(&self, id: MessageId, content: &str, reasoning: &str) -> Result<()> {
+    pub fn update_answer(&self, id: MessageId, content: &str, reasoning: &str, tool_calls: &[ToolCall]) -> Result<()> {
+        let calls = calls_json(tool_calls)?;
         let n = self.conn().execute(
-            "UPDATE messages SET content = ?1, reasoning = ?2, status = 'streaming', error = NULL, updated_at = ?3
-             WHERE id = ?4",
-            params![content, reasoning, now_ms(), id],
+            "UPDATE messages SET content = ?1, reasoning = ?2, tool_calls = ?3, status = 'streaming', error = NULL,
+                 updated_at = ?4
+             WHERE id = ?5",
+            params![content, reasoning, calls, now_ms(), id],
         )?;
         if n == 0 {
             return Err(StoreError::NoMessage(id));
@@ -406,32 +473,33 @@ impl Store {
     }
 
     /// Schließt eine Antwort erfolgreich ab, mit Messwerten.
-    pub fn finish_answer(&self, id: MessageId, content: &str, reasoning: &str, metrics: &Metrics) -> Result<()> {
+    pub fn finish_answer(&self, id: MessageId, a: &AnswerState<'_>, metrics: &Metrics) -> Result<()> {
         let m = serde_json::to_string(metrics)?;
-        self.close_answer(id, content, reasoning, Status::Complete, None, Some(&m))
+        self.close_answer(id, a, Status::Complete, None, Some(&m))
     }
 
     /// Schließt eine Antwort mit Fehler, Abbruch oder Unterbrechung ab. Der
     /// bisherige Text bleibt, der Grund steht daneben.
-    pub fn fail_answer(&self, id: MessageId, content: &str, reasoning: &str, status: Status, reason: &str) -> Result<()> {
-        self.close_answer(id, content, reasoning, status, Some(reason), None)
+    pub fn fail_answer(&self, id: MessageId, a: &AnswerState<'_>, status: Status, reason: &str) -> Result<()> {
+        self.close_answer(id, a, status, Some(reason), None)
     }
 
     fn close_answer(
         &self,
         id: MessageId,
-        content: &str,
-        reasoning: &str,
+        a: &AnswerState<'_>,
         status: Status,
         error: Option<&str>,
         metrics: Option<&str>,
     ) -> Result<()> {
         let now = now_ms();
+        let calls = calls_json(a.tool_calls)?;
         let c = self.conn();
         let n = c.execute(
-            "UPDATE messages SET content = ?1, reasoning = ?2, status = ?3, error = ?4, metrics = ?5, updated_at = ?6
-             WHERE id = ?7",
-            params![content, reasoning, status.as_str(), error, metrics, now, id],
+            "UPDATE messages SET content = ?1, reasoning = ?2, tool_calls = ?3, status = ?4, error = ?5, metrics = ?6,
+                 updated_at = ?7
+             WHERE id = ?8",
+            params![a.content, a.reasoning, calls, status.as_str(), error, metrics, now, id],
         )?;
         if n == 0 {
             return Err(StoreError::NoMessage(id));
@@ -441,6 +509,27 @@ impl Store {
             params![now, id],
         )?;
         Ok(())
+    }
+
+    /// Speichert das Ergebnis eines Tool-Aufrufs am Ende des Verlaufs (für
+    /// eine Agent-Schleife). `is_error`: das Tool ist gescheitert, `content`
+    /// nennt den Grund; gespeichert als Zustand `error`.
+    pub fn add_tool_result(&self, chat: ChatId, call_id: &str, content: &str, is_error: bool) -> Result<MessageId> {
+        let parent = self.head(chat)?;
+        let now = now_ms();
+        let status = if is_error { Status::Error } else { Status::Complete };
+        let c = self.conn();
+        if c.query_row("SELECT 1 FROM chats WHERE id = ?1", params![chat], |_| Ok(())).optional()?.is_none() {
+            return Err(StoreError::NoChat(chat));
+        }
+        c.execute(
+            "INSERT INTO messages (chat_id, parent_id, role, content, status, tool_call_id, created_at, updated_at)
+             VALUES (?1, ?2, 'tool', ?3, ?4, ?5, ?6, ?6)",
+            params![chat, parent, content, status.as_str(), call_id, now],
+        )?;
+        let id = c.last_insert_rowid();
+        c.execute("UPDATE chats SET updated_at = ?1 WHERE id = ?2", params![now, chat])?;
+        Ok(id)
     }
 
     /// Löscht eine Nachricht und alles, was darauf folgt (z. B. eine
@@ -478,9 +567,9 @@ impl Store {
         path.into_iter().map(|i| slots[i].take().expect("Pfad ohne Doppel").finish()).collect()
     }
 
-    /// Die Nachrichten für den nächsten Prompt: System-Prompt, Fragen und
-    /// fertige Antworten. Denkschritte nie; eine Frage, deren Antwort nicht
-    /// scheiterte, auch nicht.
+    /// Die Nachrichten für den nächsten Prompt: System-Prompt, Fragen, fertige
+    /// Antworten (mit ihren Tool-Aufrufen) und Tool-Ergebnisse. Denkschritte
+    /// nie; eine Frage, deren Antwort scheiterte, auch nicht.
     pub fn prompt_history(&self, chat: ChatId) -> Result<Vec<ChatMessage>> {
         let head = self.chat(chat)?.ok_or(StoreError::NoChat(chat))?;
         let msgs = self.messages(chat)?;
@@ -500,16 +589,32 @@ impl Store {
                         out.push(ChatMessage::new(Role::User, m.content.clone()));
                     }
                 }
-                Role::Assistant if m.status == Status::Complete => out.push(ChatMessage::new(Role::Assistant, m.content.clone())),
-                Role::System => out.push(ChatMessage::new(Role::System, m.content.clone())),
+                Role::Assistant if m.status == Status::Complete => {
+                    out.push(ChatMessage::assistant_calls(m.content.clone(), m.tool_calls.clone()))
+                }
                 Role::Assistant => {}
+                Role::System => out.push(ChatMessage::new(Role::System, m.content.clone())),
+                // Auch ein gescheitertes Tool geht zurück: Der Inhalt nennt dem Modell den Grund.
+                Role::Tool => out.push(ChatMessage::tool_result(m.tool_call_id.clone().unwrap_or_default(), m.content.clone())),
             }
         }
         Ok(out)
     }
 }
 
-const SELECT_MESSAGE: &str = "SELECT id, chat_id, parent_id, role, content, reasoning, status, error, metrics, model, created_at, updated_at FROM messages";
+/// Der Stand einer Antwort, wie er geschrieben wird.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AnswerState<'a> {
+    pub content: &'a str,
+    pub reasoning: &'a str,
+    pub tool_calls: &'a [ToolCall],
+}
+
+fn calls_json(calls: &[ToolCall]) -> Result<Option<String>> {
+    Ok(if calls.is_empty() { None } else { Some(serde_json::to_string(calls)?) })
+}
+
+const SELECT_MESSAGE: &str = "SELECT id, chat_id, parent_id, role, content, reasoning, status, error, metrics, model, created_at, updated_at, tool_calls, tool_call_id, settings FROM messages";
 
 struct RawMessage {
     id: MessageId,
@@ -524,6 +629,9 @@ struct RawMessage {
     model: Option<String>,
     created_at: i64,
     updated_at: i64,
+    tool_calls: Option<String>,
+    tool_call_id: Option<String>,
+    settings: Option<String>,
 }
 
 fn raw_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawMessage> {
@@ -540,6 +648,9 @@ fn raw_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawMessage> {
         model: r.get(9)?,
         created_at: r.get(10)?,
         updated_at: r.get(11)?,
+        tool_calls: r.get(12)?,
+        tool_call_id: r.get(13)?,
+        settings: r.get(14)?,
     })
 }
 
@@ -556,6 +667,9 @@ impl RawMessage {
             error: self.error,
             metrics: self.metrics.as_deref().map(serde_json::from_str).transpose()?,
             model: self.model,
+            tool_calls: self.tool_calls.as_deref().map(serde_json::from_str).transpose()?.unwrap_or_default(),
+            tool_call_id: self.tool_call_id,
+            settings: self.settings.as_deref().map(serde_json::from_str).transpose()?,
             created_at: self.created_at,
             updated_at: self.updated_at,
         })

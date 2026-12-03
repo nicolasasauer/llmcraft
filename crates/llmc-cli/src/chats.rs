@@ -87,6 +87,7 @@ fn show(store: &Store, id: ChatId, json: bool) -> Result<i32> {
             Role::User => "Du",
             Role::Assistant => "Modell",
             Role::System => "System",
+            Role::Tool => "Tool",
         };
         let state = match m.status {
             Status::Complete => String::new(),
@@ -96,8 +97,14 @@ fn show(store: &Store, id: ChatId, json: bool) -> Result<i32> {
         if !m.reasoning.is_empty() {
             println!("{}", ui::dim(&format!("[denkt] {}", m.reasoning.trim())));
         }
+        if let Some(id) = &m.tool_call_id {
+            println!("{}", ui::dim(&format!("Ergebnis zu Aufruf {id}")));
+        }
         if !m.content.is_empty() {
             println!("{}", m.content);
+        }
+        for c in &m.tool_calls {
+            println!("{}", ui::dim(&format!("ruft Tool {} auf: {}", c.name, c.arguments)));
         }
         if let Some(e) = &m.error {
             let line = format!("{}: {e}", m.status.label());

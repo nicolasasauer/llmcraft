@@ -5,11 +5,15 @@
 //! Aufzeichnungen sind JSON-Zeilen wie bei `llmcraft-cli monitor --record`;
 //! beide Wege schreiben und lesen dasselbe Format.
 
-use crate::app::{button, primary, soft, Core};
+use crate::app::{button, card, card_with, muted, page, primary, row, soft, Core};
 use crate::chart::{tile, Chart, Inks, Series, Unit};
+use craft::behavior::ColumnWidth;
+use craft::ui::display::{Elide, Shade};
+use craft::ui::layout::{empty_cell, GridFit};
+use craft::ui::layout_components::{Grid, Row};
 use craft::theme::variant::Tone;
 use craft::ui::choice::Segmented;
-use craft::ui::contract::{Bind, Entry, Props as _, Show as _};
+use craft::ui::contract::{Bind, Entry, Gap, Props as _, Show as _, ShowContainer as _};
 use craft::ui::display::{Badge, Text};
 use craft::ui::notices::Notice;
 use egui::Ui;
@@ -17,6 +21,16 @@ use llmc_core::{human_bytes, Fact};
 use llmc_hw::{ProcessRole, Sample};
 use std::io::Write as _;
 use std::path::PathBuf;
+
+// Reihenfarben aus `data.series.*`: Blau für die CPU, Orange für das, was
+// auffallen soll (LLM-Prozesse, Überlauf in den System-RAM); kein Rot, das
+// als Fehler gelesen würde.
+const CPU_INK: usize = 5;
+const LLM_INK: usize = 1;
+const GPU_INKS: [usize; 4] = [6, 4, 2, 7];
+const VRAM_INK: usize = 3;
+const SPILL_INK: usize = 1;
+const RAM_INK: usize = 4;
 
 /// Messungen im Speicher: 15 Minuten bei einer Messung je Sekunde.
 pub const CAPACITY: usize = 900;
@@ -174,13 +188,16 @@ impl MonitorView {
 
     pub fn ui(&mut self, ui: &mut Ui) {
         let inks = Inks::of(ui);
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        page(ui, |ui| self.content(ui, &inks));
+    }
+
+    fn content(&mut self, ui: &mut Ui, inks: &Inks) {
+        {
             self.toolbar(ui);
             if let Some(e) = &self.error {
                 Notice::new(Tone::Bad, e.clone()).show(ui);
             }
             self.recordings_list(ui);
-            ui.add_space(8.0);
 
             // Daten: live aus dem Ringpuffer oder aus einer Aufzeichnung.
             let (x, latest, at_cursor, window, live) = match &self.source {
@@ -210,11 +227,10 @@ impl MonitorView {
             };
 
             let Some(latest) = latest else {
-                Text::new("Erste Messung läuft …").show(ui);
+                card(ui, "", |ui| muted(ui, "Erste Messung läuft …"));
                 return;
             };
-            self.tiles(ui, &inks, &latest);
-            ui.add_space(10.0);
+            self.tiles(ui, &latest);
 
             let start = window.0;
             let describe = move |t: u64| {
@@ -228,75 +244,71 @@ impl MonitorView {
             };
             let mut hover = None;
             let h = 110.0;
-            let mut cpu = vec![Series { name: "gesamt".into(), color: 0, values: x.cpu.clone(), fill: true }];
+            let mut cpu = vec![Series { name: "gesamt".into(), color: CPU_INK, values: x.cpu.clone(), fill: true }];
             if x.cpu_llm.iter().any(Option::is_some) {
-                cpu.push(Series { name: "LLM-Prozesse".into(), color: 2, values: x.cpu_llm.clone(), fill: false });
+                cpu.push(Series { name: "LLM-Prozesse".into(), color: LLM_INK, values: x.cpu_llm.clone(), fill: false });
             }
             hover = hover.or(Chart { title: "CPU", unit: Unit::Percent, times: &x.times, series: cpu, window, y_max: None, limit: None, height: h }
-                .show(ui, &inks, self.cursor, &describe));
-            ui.add_space(8.0);
+                .show(ui, inks, self.cursor, &describe));
             let gpu: Vec<Series> = x
                 .gpu_names
                 .iter()
                 .enumerate()
-                .map(|(i, n)| Series { name: n.clone(), color: i + 1, values: x.gpu_util[i].clone(), fill: x.gpu_names.len() == 1 })
+                .map(|(i, n)| Series { name: n.clone(), color: GPU_INKS[i % GPU_INKS.len()], values: x.gpu_util[i].clone(), fill: x.gpu_names.len() == 1 })
                 .collect();
             hover = hover.or(Chart { title: "GPU-Last", unit: Unit::Percent, times: &x.times, series: gpu, window, y_max: None, limit: None, height: h }
-                .show(ui, &inks, self.cursor, &describe));
-            ui.add_space(8.0);
+                .show(ui, inks, self.cursor, &describe));
             let vram_title = format!("Grafikspeicher · {}", x.primary.clone().unwrap_or_else(|| "keine GPU".into()));
             hover = hover.or(Chart {
                 title: &vram_title,
                 unit: Unit::Bytes,
                 times: &x.times,
                 series: vec![
-                    Series { name: "VRAM".into(), color: 3, values: x.vram_used.clone(), fill: true },
-                    Series { name: "im System-RAM".into(), color: 4, values: x.vram_shared.clone(), fill: false },
+                    Series { name: "VRAM".into(), color: VRAM_INK, values: x.vram_used.clone(), fill: true },
+                    Series { name: "im System-RAM".into(), color: SPILL_INK, values: x.vram_shared.clone(), fill: false },
                 ],
                 window,
                 y_max: x.vram_total,
                 limit: x.vram_total.map(|t| (t, "gesamt")),
                 height: h,
             }
-            .show(ui, &inks, self.cursor, &describe));
-            ui.add_space(8.0);
+            .show(ui, inks, self.cursor, &describe));
             hover = hover.or(Chart {
                 title: "Arbeitsspeicher",
                 unit: Unit::Bytes,
                 times: &x.times,
-                series: vec![Series { name: "belegt".into(), color: 5, values: x.ram_used.clone(), fill: true }],
+                series: vec![Series { name: "belegt".into(), color: RAM_INK, values: x.ram_used.clone(), fill: true }],
                 window,
                 y_max: x.ram_total,
                 limit: None,
                 height: h,
             }
-            .show(ui, &inks, self.cursor, &describe));
+            .show(ui, inks, self.cursor, &describe));
             if hover != self.cursor {
                 self.cursor = hover;
                 ui.ctx().request_repaint();
             }
 
-            ui.add_space(12.0);
             let (shown, when) = match &at_cursor {
                 Some(s) => (s, format!("Stand {}", describe(s.unix_ms))),
                 None => (&latest, if live { "aktuell".to_string() } else { "Ende der Aufzeichnung".to_string() }),
             };
-            ui.horizontal(|ui| {
-                Text::new("Wer verbraucht was").role(craft::theme::TypeRole::Heading).show(ui);
-                Text::new(when).shade(craft::ui::display::Shade::Muted).show(ui);
-            });
-            process_table(ui, &inks, shown);
-            if let Some(n) = &shown.note {
-                ui.add_space(6.0);
-                Text::new(n.clone()).shade(craft::ui::display::Shade::Muted).show(ui);
-            }
-        });
+            card_with(
+                ui,
+                "Wer verbraucht was",
+                |ui| muted(ui, when.clone()),
+                |ui| {
+                    process_table(ui, shown);
+                    if let Some(n) = &shown.note {
+                        Text::new(n.clone()).role(craft::theme::TypeRole::Caption).shade(Shade::Faint).show(ui);
+                    }
+                },
+            );
+        }
     }
 
     fn toolbar(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            Text::new("Monitor").role(craft::theme::TypeRole::Heading).show(ui);
-            ui.add_space(12.0);
+        Row::new().fill_width().wrap(true).gap(Gap::Item).show(ui, |ui, _| {
             match &self.source {
                 Source::Live => {
                     let entries = [Entry::new(60u64, "1 min"), Entry::new(300u64, "5 min"), Entry::new(900u64, "15 min")];
@@ -317,7 +329,6 @@ impl MonitorView {
                     }
                 }
             }
-            ui.add_space(12.0);
             let mut rec = self.core.recorder.lock();
             match rec.as_ref() {
                 Some(r) => {
@@ -359,22 +370,28 @@ impl MonitorView {
 
     fn recordings_list(&mut self, ui: &mut Ui) {
         let Some(list) = &self.list else { return };
-        ui.add_space(6.0);
-        if list.is_empty() {
-            Text::new(format!("Noch keine Aufzeichnungen in {}", recordings_dir().display())).shade(craft::ui::display::Shade::Muted).show(ui);
-            return;
-        }
         let mut open = None;
-        for (path, size) in list {
-            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            // Knopf vorn, damit er auch in schmalen Fenstern sichtbar bleibt.
-            ui.horizontal(|ui| {
-                if button(ui, "Öffnen") {
-                    open = Some(path.clone());
-                }
-                Text::new(format!("{name} · {}", human_bytes(*size))).show(ui);
-            });
-        }
+        card(ui, "Aufzeichnungen", |ui| {
+            if list.is_empty() {
+                muted(ui, format!("Noch keine Aufzeichnungen in {}", recordings_dir().display()));
+            }
+            for (path, size) in list {
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                row(
+                    ui,
+                    ("recording", &name),
+                    |ui| {
+                        Text::new(name.clone()).elide(Elide::Middle).show(ui);
+                        muted(ui, human_bytes(*size));
+                    },
+                    |ui| {
+                        if button(ui, "Öffnen") {
+                            open = Some(path.clone());
+                        }
+                    },
+                );
+            }
+        });
         if let Some(path) = open {
             match std::fs::read_to_string(&path) {
                 Ok(text) => {
@@ -394,7 +411,7 @@ impl MonitorView {
         }
     }
 
-    fn tiles(&self, ui: &mut Ui, inks: &Inks, s: &Sample) {
+    fn tiles(&self, ui: &mut Ui, s: &Sample) {
         let gpu = s.gpus.iter().max_by_key(|g| g.gpu.vram_total_bytes.get().copied().unwrap_or(0));
         let pct = |f: &Fact<f64>| f.show(|v| format!("{v:.0} %"));
         let ram_used = known_b(&s.memory.total_bytes).zip(known_b(&s.memory.available_bytes)).map(|(t, a)| t - a);
@@ -406,13 +423,9 @@ impl MonitorView {
             .and_then(|g| g.vram_used_bytes.get().zip(g.vram_total_bytes.get()))
             .is_some_and(|(u, t)| *t > 0 && *u as f64 / *t as f64 >= 0.9);
         let spill = vram.and_then(|g| g.shared_used_bytes.get().copied()).unwrap_or(0);
-        let w = ((ui.available_width() - 5.0 * 12.0) / 5.0).clamp(120.0, 220.0);
-        ui.horizontal_wrapped(|ui| {
-            tile(ui, inks, w, "CPU", &pct(&s.cpu.total_percent), &format!("{} logische Kerne", s.cpu.logical_cores), false);
-            tile(
-                ui,
-                inks,
-                w,
+        Row::new().fill_width().gap(Gap::Section).show(ui, |ui, _| {
+            tile(ui, "CPU", &pct(&s.cpu.total_percent), &format!("{} logische Kerne", s.cpu.logical_cores), false);
+            tile(ui,
                 "Arbeitsspeicher",
                 &ram_used.map(|u| human_bytes(u as u64)).unwrap_or_else(|| "—".into()),
                 &format!("von {}", s.memory.total_bytes.show(|b| human_bytes(*b))),
@@ -420,31 +433,25 @@ impl MonitorView {
             );
             match gpu {
                 Some(g) => {
-                    tile(ui, inks, w, "GPU-Last", &pct(&g.utilization_percent), &g.gpu.name, false);
+                    tile(ui, "GPU-Last", &pct(&g.utilization_percent), &g.gpu.name, false);
                     let detail = if vram_full && spill >= 256 << 20 {
                         format!("fast voll, {} im System-RAM", human_bytes(spill))
                     } else {
                         format!("von {}", g.gpu.vram_total_bytes.show(|b| human_bytes(*b)))
                     };
-                    tile(
-                        ui,
-                        inks,
-                        w,
+                    tile(ui,
                         "VRAM",
                         &g.gpu.vram_used_bytes.show(|b| human_bytes(*b)),
                         &detail,
                         vram_full && spill >= 256 << 20,
                     );
                 }
-                None => tile(ui, inks, w, "GPU", "—", "keine erkannt", false),
+                None => tile(ui, "GPU", "—", "keine erkannt", false),
             }
-            tile(
-                ui,
-                inks,
-                w,
+            tile(ui,
                 "LLM-Prozesse",
                 &human_bytes(llm_vram),
-                &format!("VRAM · {:.0} % CPU · {} Programme", llm_cpu, llm.len()),
+                &format!("VRAM · {:.0} % CPU · {} {}", llm_cpu, llm.len(), if llm.len() == 1 { "Programm" } else { "Programme" }),
                 false,
             );
         });
@@ -465,46 +472,59 @@ fn list_recordings() -> Vec<(PathBuf, u64)> {
     v
 }
 
-fn process_table(ui: &mut Ui, inks: &Inks, s: &Sample) {
+/// Programm und Rolle so breit wie ihr Inhalt, die Zahlen in festen Spalten,
+/// damit sie nicht springen, wenn sich ein Wert ändert.
+const PROCESS_COLUMNS: [ColumnWidth; 8] = [
+    ColumnWidth::Content,
+    ColumnWidth::Fixed(96.0),
+    ColumnWidth::Fixed(64.0),
+    ColumnWidth::Fixed(64.0),
+    ColumnWidth::Fixed(96.0),
+    ColumnWidth::Fixed(120.0),
+    ColumnWidth::Fixed(96.0),
+    ColumnWidth::Fixed(72.0),
+];
+
+fn process_table(ui: &mut Ui, s: &Sample) {
     if s.processes.is_empty() {
-        Text::new("Keine Werte je Prozess.").shade(craft::ui::display::Shade::Muted).show(ui);
+        muted(ui, "Keine Werte je Prozess.");
         return;
     }
     let pct = |f: &Fact<f64>| f.show(|v| format!("{v:.0} %"));
     let bytes = |f: &Fact<u64>| f.show(|b| human_bytes(*b));
-    egui::Grid::new("monitor-processes").striped(true).spacing([18.0, 4.0]).show(ui, |ui| {
+    Grid::new(&PROCESS_COLUMNS).fit(GridFit::Fixed).gap(Gap::Stack).show(ui, |ui, _| {
         for h in ["Programm", "Rolle", "CPU", "GPU", "VRAM", "im System-RAM", "RAM", "PID"] {
-            ui.label(egui::RichText::new(h).strong().color(inks.text));
+            Text::new(h).role(craft::theme::TypeRole::Label).shade(Shade::Muted).show(ui);
         }
-        ui.end_row();
-        for p in &s.processes {
+        for (r, p) in s.processes.iter().enumerate() {
             let name = if p.count > 1 { format!("{} ({})", p.name, p.count) } else { p.name.clone() };
-            ui.label(egui::RichText::new(name).color(inks.text));
+            Text::new(name).role(craft::theme::TypeRole::BodyStrong).id_salt((r, "name")).show(ui);
             match p.role {
                 ProcessRole::Llmcraft => {
-                    Badge::new("LLM Craft").variant(soft(Tone::Good)).show(ui);
+                    Badge::new("LLM Craft").variant(soft(Tone::Good)).id_salt((r, "role")).show(ui);
                 }
                 ProcessRole::Inference => {
-                    Badge::new("Inferenz").variant(soft(Tone::Warn)).show(ui);
+                    Badge::new("Inferenz").variant(soft(Tone::Warn)).id_salt((r, "role")).show(ui);
                 }
-                ProcessRole::Other => {
-                    ui.label("");
-                }
+                ProcessRole::Other => empty_cell(ui),
             }
-            for (v, f) in [
+            for (c, (v, note)) in [
                 (pct(&p.cpu_percent), &p.cpu_percent.note),
                 (pct(&p.gpu_percent), &p.gpu_percent.note),
                 (bytes(&p.vram_bytes), &p.vram_bytes.note),
                 (bytes(&p.shared_bytes), &p.shared_bytes.note),
                 (bytes(&p.ram_bytes), &p.ram_bytes.note),
-            ] {
-                let r = ui.label(egui::RichText::new(v).color(inks.text));
-                if let Some(n) = f {
-                    r.on_hover_text(n);
-                }
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let cell = Text::new(v).id_salt((r, c));
+                match note {
+                    Some(n) => cell.tooltip(n.clone()).show(ui),
+                    None => cell.show(ui),
+                };
             }
-            ui.label(egui::RichText::new(p.pid.to_string()).color(inks.muted));
-            ui.end_row();
+            Text::new(p.pid.to_string()).shade(Shade::Faint).id_salt((r, "pid")).show(ui);
         }
     });
 }

@@ -1,11 +1,17 @@
 //! Bibliothek: vorhandene Modelle aller Backends, Suche auf Hugging Face,
 //! Dateien eines Repos mit Hardware-Ampel und Downloads mit Fortschritt.
 
-use crate::app::{button, primary, row, Core};
+use crate::app::{button, muted, primary, row, rows, Core};
 use crate::state::{Loadable, Shared};
 use craft::theme::variant::Tone;
-use craft::ui::contract::{Bind, Entry, Props as _, Show as _, Sizing};
-use craft::ui::display::{Badge, Progress, Spinner, Text};
+use craft::behavior::ColumnWidth;
+use craft::ui::buttons::Button;
+use craft::ui::contract::{Bind, Entry, Gap, Pad, Props as _, Show as _, ShowContainer as _, Sizing};
+use craft::ui::display::{Badge, Elide, Progress, Shade, Spinner, Text};
+use craft::ui::form::{Field, Help};
+use craft::ui::layout::empty_cell;
+use craft::ui::layout_components::{Grid, Row, Stack};
+use craft::ui::sections::Panel;
 use craft::ui::notices::Notice;
 use craft::ui::pickers::Select;
 use craft::ui::text::TextField;
@@ -48,6 +54,29 @@ pub struct Library {
 }
 
 const CONTEXTS: [u32; 6] = [2048, 4096, 8192, 16384, 32768, 65536];
+const VARIANT_COLUMNS: [ColumnWidth; 4] = [ColumnWidth::Content; 4];
+
+/// Eine Tokenzahl, wie man sie liest: 262144 → „262k“, 1048576 → „1M“.
+pub fn tokens(n: u64) -> String {
+    match n {
+        n if n >= 1 << 20 && n % (1 << 20) == 0 => format!("{}M", n >> 20),
+        n if n >= 1024 => format!("{}k", n / 1024),
+        n => n.to_string(),
+    }
+}
+
+/// Eine Anzahl mit Tausenderpunkten.
+fn count(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push('.');
+        }
+        out.push(c);
+    }
+    out
+}
 
 impl Library {
     pub fn new(core: Core) -> Self {
@@ -68,21 +97,19 @@ impl Library {
     }
 
     pub fn ui(&mut self, ui: &mut Ui) {
-        ui.columns(2, |cols| {
-            egui::ScrollArea::vertical().id_salt("local").auto_shrink([false, false]).show(&mut cols[0], |ui| self.local(ui));
-            egui::ScrollArea::vertical().id_salt("hub").auto_shrink([false, false]).show(&mut cols[1], |ui| self.hub(ui));
+        Row::new().fill().pad(Pad::Regular).gap(Gap::Section).show(ui, |ui, _| {
+            Panel::new("Meine Modelle").titled().framed().pad(Pad::Roomy).show(ui, |ui, _| rows(ui, |ui| self.local(ui)));
+            Panel::new("Hugging Face").titled().framed().pad(Pad::Roomy).show(ui, |ui, _| rows(ui, |ui| self.hub(ui)));
         });
     }
 
     fn local(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            Text::new("Meine Modelle").role(craft::theme::TypeRole::Heading).show(ui);
+        Row::new().fill_width().gap(Gap::Item).show(ui, |ui, _| {
+            TextField::new("Filter", Bind::bound(&mut self.filter)).placeholder("Modelle filtern").sizing(Sizing::FillWidth).show(ui);
             if button(ui, "Aktualisieren") {
                 self.core.refresh_models();
             }
         });
-        TextField::new("Filter", Bind::bound(&mut self.filter)).placeholder("Modelle filtern").sizing(Sizing::FillWidth).show(ui);
-        ui.add_space(6.0);
 
         let models = self.core.models.get();
         match models {
@@ -98,40 +125,47 @@ impl Library {
                 }
                 let needle = self.filter.to_lowercase();
                 let mut last_backend = "";
+                let mut shown = 0;
                 for m in list.models.iter().filter(|m| needle.is_empty() || m.full_name().to_lowercase().contains(&needle)) {
+                    shown += 1;
                     if m.backend != last_backend {
-                        ui.add_space(8.0);
-                        Text::new(backend_title(m.backend)).role(craft::theme::TypeRole::SectionCaption).show(ui);
+                        Text::new(backend_title(m.backend)).role(craft::theme::TypeRole::SectionCaption).shade(Shade::Muted).show(ui);
                         last_backend = m.backend;
                     }
-                    row(ui, 170.0, |ui| {
-                            Text::new(m.id.clone()).role(craft::theme::TypeRole::BodyStrong).show(ui);
+                    row(
+                        ui,
+                        ("model", m.full_name()),
+                        |ui| {
+                            Text::new(m.id.clone()).role(craft::theme::TypeRole::BodyStrong).elide(Elide::Middle).show(ui);
                             let line = format!(
                                 "{} · {} · {} · Kontext {}",
                                 m.parameter_size.show(|s| s.clone()),
                                 m.quantization.show(|s| s.clone()),
                                 m.disk_bytes.show(|b| human_bytes(*b)),
-                                m.context_length.show(|c| c.to_string())
+                                m.context_length.show(|c| tokens(*c))
                             );
-                            Text::new(line).shade(craft::ui::display::Shade::Muted).show(ui);
-                        }, |ui| {
+                            Text::new(line).shade(Shade::Muted).elide(Elide::End).show(ui);
+                        },
+                        |ui| {
                             if m.state == llmc_engine::ModelState::Loaded {
                                 Badge::new("geladen").variant(crate::app::soft(Tone::Good)).show(ui);
                             }
                             if button(ui, "Chatten") {
                                 self.open_in_chat = Some(m.full_name());
                             }
-                        });
-                    ui.separator();
+                        },
+                    );
+                }
+                if shown == 0 {
+                    muted(ui, if list.models.is_empty() { "Noch keine Modelle. Rechts auf Hugging Face suchen und eines laden." } else { "Kein Modell passt zum Filter." });
                 }
             }
         }
     }
 
     fn hub(&mut self, ui: &mut Ui) {
-        Text::new("Hugging Face").role(craft::theme::TypeRole::Heading).show(ui);
         let mut go = false;
-        ui.horizontal(|ui| {
+        Row::new().fill_width().gap(Gap::Item).show(ui, |ui, _| {
             let out = TextField::new("Suche", Bind::bound(&mut self.query))
                 .placeholder("z. B. qwen3, gemma, mistral")
                 .sizing(Sizing::FillWidth)
@@ -146,12 +180,8 @@ impl Library {
         self.downloads_ui(ui);
 
         // Gewähltes Repo mit seinen Dateien.
-        let mut back = false;
-        if let Loadable::Ready(_) | Loadable::Loading | Loadable::Failed(_) = &*self.files.lock() {
-            back = true;
-        }
-        if back {
-            ui.add_space(8.0);
+        let chosen = !matches!(&*self.files.lock(), Loadable::Idle);
+        if chosen {
             if button(ui, "← Zurück zu den Suchergebnissen") {
                 self.files.set(Loadable::Idle);
                 return;
@@ -160,12 +190,9 @@ impl Library {
             return;
         }
 
-        ui.add_space(8.0);
         let results = self.results.get();
         match results {
-            Loadable::Idle => {
-                Text::new("GGUF-Modelle suchen, Dateien prüfen und herunterladen.").shade(craft::ui::display::Shade::Muted).show(ui);
-            }
+            Loadable::Idle => muted(ui, "GGUF-Modelle suchen, Dateien prüfen und herunterladen."),
             Loadable::Loading => {
                 Spinner::new().show(ui);
             }
@@ -174,28 +201,35 @@ impl Library {
             }
             Loadable::Ready(hits) => {
                 if hits.is_empty() {
-                    Text::new("Keine Treffer.").show(ui);
+                    muted(ui, "Keine Treffer.");
                 }
                 for h in hits {
-                    row(ui, 180.0, |ui| {
-                            Text::new(h.id.clone()).role(craft::theme::TypeRole::BodyStrong).show(ui);
-                            Text::new(format!("{} Downloads · {} Likes", h.downloads, h.likes)).shade(craft::ui::display::Shade::Muted).show(ui);
-                        }, |ui| {
+                    row(
+                        ui,
+                        ("hit", &h.id),
+                        |ui| {
+                            Text::new(h.id.clone()).role(craft::theme::TypeRole::BodyStrong).elide(Elide::Middle).show(ui);
+                            Text::new(format!("{} Downloads · {} Likes", count(h.downloads), count(h.likes))).shade(Shade::Muted).show(ui);
+                        },
+                        |ui| {
                             if !matches!(h.gated, serde_json::Value::Bool(false) | serde_json::Value::Null) {
-                                Badge::new("geschützt").variant(crate::app::soft(Tone::Warn)).tooltip("Zugang auf huggingface.co freischalten und HF_TOKEN setzen").show(ui);
+                                Badge::new("geschützt")
+                                    .variant(crate::app::soft(Tone::Warn))
+                                    .tooltip("Zugang auf huggingface.co freischalten und HF_TOKEN setzen")
+                                    .show(ui);
                             }
                             if button(ui, "Dateien") {
                                 self.open_repo(h.id.clone());
                             }
-                        });
-                    ui.separator();
+                        },
+                    );
                 }
             }
         }
     }
 
     fn files_ui(&mut self, ui: &mut Ui) {
-        let entries: Vec<Entry<u32>> = CONTEXTS.iter().map(|&c| Entry::new(c, format!("{c} Tokens"))).collect();
+        let entries: Vec<Entry<u32>> = CONTEXTS.iter().map(|&c| Entry::new(c, format!("{} Tokens", tokens(c as u64)))).collect();
         let hw = self.core.hw.get();
         let gpu = hw.as_ref().and_then(|h| h.gpus.primary().cloned());
         let vram_free = gpu.as_ref().map(|g| g.vram_free_bytes()).unwrap_or_else(|| Fact::unknown("keine GPU erkannt"));
@@ -216,37 +250,40 @@ impl Library {
                     Text::new(rf.repo.clone()).role(craft::theme::TypeRole::Title).show(ui);
                     match &rf.summary {
                         Ok(s) => {
-                            Text::new(format!(
-                                "{} · {} · Kontext bis {}",
-                                s.name.show(|n| n.clone()),
-                                s.architecture.show(|a| a.clone()),
-                                s.context_length.show(|c| c.to_string())
-                            ))
-                            .shade(craft::ui::display::Shade::Muted)
-                            .show(ui);
+                            muted(
+                                ui,
+                                format!(
+                                    "{} · {} · Kontext bis {}",
+                                    s.name.show(|n| n.clone()),
+                                    s.architecture.show(|a| a.clone()),
+                                    s.context_length.show(|c| tokens(*c))
+                                ),
+                            );
                         }
                         Err(e) => {
                             Notice::new(Tone::Warn, format!("GGUF-Kopf nicht lesbar, kein Hardware-Check: {e}")).show(ui);
                         }
                     }
-                    ui.horizontal(|ui| {
-                        Select::new("Kontext", Bind::bound(&mut self.ctx_len), &entries).show(ui);
-                        Text::new(match &gpu {
-                            Some(g) => format!("{}: {} frei", g.name, vram_free.explain(|b| human_bytes(*b))),
-                            None => "keine GPU erkannt".into(),
-                        })
-                        .shade(craft::ui::display::Shade::Muted)
-                        .show(ui);
-                    });
-                    ui.add_space(6.0);
-                    egui::Grid::new("variants").striped(true).num_columns(4).spacing([16.0, 6.0]).show(ui, |ui| {
-                        for v in &rf.variants {
+                    Field::new("Kontext")
+                        .help(Help::Text(
+                            match &gpu {
+                                Some(g) => format!("{}: {} frei", g.name, vram_free.explain(|b| human_bytes(*b))),
+                                None => "keine GPU erkannt".to_string(),
+                            }
+                            .into(),
+                        ))
+                        .show(ui, |ui, _| {
+                            Select::new("Kontext", Bind::bound(&mut self.ctx_len), &entries).show(ui);
+                        });
+                    Grid::new(&VARIANT_COLUMNS).fill_width().gap(Gap::Stack).show(ui, |ui, _| {
+                        for h in ["Quantisierung", "Größe", "Passt es?", ""] {
+                            Text::new(h).role(craft::theme::TypeRole::Label).shade(Shade::Muted).show(ui);
+                        }
+                        for (i, v) in rf.variants.iter().enumerate() {
                             Text::new(v.quant.clone().unwrap_or_else(|| "?".into())).role(craft::theme::TypeRole::BodyStrong).show(ui);
                             Text::new(human_bytes(v.total_size())).show(ui);
                             match (&v.auxiliary, &rf.summary) {
-                                (Some(kind), _) => {
-                                    Text::new(kind.clone()).shade(craft::ui::display::Shade::Muted).show(ui);
-                                }
+                                (Some(kind), _) => muted(ui, kind.clone()),
                                 (None, Ok(s)) => {
                                     let rep = llmc_hw::estimate(&FitInput {
                                         weights_bytes: v.total_size(),
@@ -260,18 +297,21 @@ impl Library {
                                         rep.total_bytes.explain(|b| human_bytes(*b)),
                                         rep.reason.clone().unwrap_or_default()
                                     );
-                                    Badge::new(rep.verdict.label()).variant(crate::app::soft(verdict_tone(rep.verdict))).tooltip(tip).show(ui);
+                                    Badge::new(rep.verdict.label())
+                                        .variant(crate::app::soft(verdict_tone(rep.verdict)))
+                                        .tooltip(tip)
+                                        .id_salt(("fit", i))
+                                        .show(ui);
                                 }
-                                (None, Err(_)) => {
-                                    Text::new("—").show(ui);
+                                (None, Err(_)) => muted(ui, "—"),
+                            }
+                            if v.auxiliary.is_none() {
+                                if Button::new("Laden").id_salt(("load", i)).show(ui).clicks > 0 {
+                                    download = Some(v.clone());
                                 }
+                            } else {
+                                empty_cell(ui);
                             }
-                            if v.auxiliary.is_none() && button(ui, "Laden") {
-                                download = Some(v.clone());
-                            } else if v.auxiliary.is_some() {
-                                ui.label("");
-                            }
-                            ui.end_row();
                         }
                     });
                 }
@@ -287,22 +327,29 @@ impl Library {
         if list.is_empty() {
             return;
         }
-        ui.add_space(8.0);
-        Text::new("Downloads").role(craft::theme::TypeRole::SectionCaption).show(ui);
-        for d in list.iter().rev() {
+        Text::new("Downloads").role(craft::theme::TypeRole::SectionCaption).shade(Shade::Muted).show(ui);
+        for (i, d) in list.iter().enumerate().rev() {
             match &d.state {
                 DlState::Running => {
-                    Text::new(format!("{} – {} von {}", d.label, human_bytes(d.have), human_bytes(d.total))).show(ui);
-                    Progress::new(if d.total > 0 { d.have as f32 / d.total as f32 } else { 0.0 }).show(ui);
+                    Stack::new().fill_width().gap(Gap::Tight).id_salt(("dl", i)).show(ui, |ui, _| {
+                        Text::new(format!("{} – {} von {}", d.label, human_bytes(d.have), human_bytes(d.total))).elide(Elide::Middle).show(ui);
+                        Progress::new(if d.total > 0 { d.have as f32 / d.total as f32 } else { 0.0 }).show(ui);
+                    });
                 }
                 DlState::Done(model) => {
-                    ui.horizontal(|ui| {
-                        Badge::new("fertig").variant(crate::app::soft(Tone::Good)).show(ui);
-                        Text::new(d.label.clone()).show(ui);
-                        if button(ui, "Chatten") {
-                            self.open_in_chat = Some(model.clone());
-                        }
-                    });
+                    row(
+                        ui,
+                        ("dl", i),
+                        |ui| {
+                            Text::new(d.label.clone()).elide(Elide::Middle).show(ui);
+                        },
+                        |ui| {
+                            Badge::new("fertig").variant(crate::app::soft(Tone::Good)).show(ui);
+                            if button(ui, "Chatten") {
+                                self.open_in_chat = Some(model.clone());
+                            }
+                        },
+                    );
                 }
                 DlState::Failed(e) => {
                     Notice::new(Tone::Bad, format!("{}: {e}", d.label)).show(ui);

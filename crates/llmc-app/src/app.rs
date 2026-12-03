@@ -8,8 +8,10 @@ use crate::system::System;
 use crate::workbench::Workbench;
 use craft::ui::buttons::Button;
 use craft::ui::choice::Segmented;
-use craft::ui::contract::{Bind, Entry, Props as _, Show as _};
-use craft::ui::display::{Badge, Progress, Text};
+use craft::ui::contract::{Bind, Entry, Gap, Pad, Props as _, Scroll, Show as _, ShowContainer as _};
+use craft::ui::display::{Badge, Divider, Progress, Text};
+use craft::ui::layout_components::{Row, Stack};
+use craft::ui::style::SurfaceKind;
 use craft::ui::runtime::env::{RootEnv, WindowKey};
 use craft::ui::runtime::frame::FrameInput;
 use craft::ui::shell::app::ShellApp;
@@ -240,17 +242,49 @@ impl ShellApp for App {
     }
 }
 
-/// Eine Listenzeile: links der Inhalt, rechts die Aktionen. Ohne
-/// Rechts-nach-links-Layout, das die Craft-Knöpfe nicht treffen lässt.
-pub fn row(ui: &mut Ui, actions_w: f32, left: impl FnOnce(&mut Ui), right: impl FnOnce(&mut Ui)) {
-    ui.horizontal(|ui| {
-        let w = (ui.available_width() - actions_w).max(80.0);
-        ui.allocate_ui_with_layout(egui::vec2(w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-            ui.set_min_width(w);
-            left(ui);
-        });
-        right(ui);
+/// Eine Listenzeile: links der Inhalt über die freie Breite, rechts die
+/// Aktionen in ihrer eigenen Breite, darunter eine Trennlinie.
+pub fn row(ui: &mut Ui, salt: impl egui::AsIdSalt, mut left: impl FnMut(&mut Ui), mut right: impl FnMut(&mut Ui)) {
+    Row::new().fill_width().gap(Gap::Section).id_salt(salt).show(ui, |ui, _| {
+        Stack::new().fill_width().gap(Gap::Tight).show(ui, |ui, _| left(ui));
+        Row::new().gap(Gap::Item).show(ui, |ui, _| right(ui));
     });
+    Divider::horizontal().show(ui);
+}
+
+/// Eine Karte: eigene Fläche mit Innenabstand und Überschrift, so breit wie
+/// der Platz.
+pub fn card(ui: &mut Ui, title: &str, add: impl FnMut(&mut Ui)) {
+    card_with(ui, title, |_| {}, add);
+}
+
+/// Wie [`card`], mit Aktionen am Ende der Überschriftenzeile.
+pub fn card_with(ui: &mut Ui, title: &str, mut actions: impl FnMut(&mut Ui), mut add: impl FnMut(&mut Ui)) {
+    Stack::new().fill_width().surface(SurfaceKind::Panel).pad(Pad::Roomy).gap(Gap::Stack).id_salt(title).show(ui, |ui, _| {
+        Row::new().fill_width().gap(Gap::Section).show(ui, |ui, _| {
+            Stack::new().fill_width().show(ui, |ui, _| {
+                Text::new(title.to_string()).role(craft::theme::TypeRole::Heading).show(ui);
+            });
+            Row::new().gap(Gap::Item).show(ui, |ui, _| actions(ui));
+        });
+        add(ui);
+    });
+}
+
+/// Der Inhalt eines Bereichs: Rand zum Fenster, Abstand zwischen den Karten,
+/// und er rollt, wenn er nicht passt.
+pub fn page(ui: &mut Ui, mut add: impl FnMut(&mut Ui)) {
+    Stack::new().fill().pad(Pad::Regular).gap(Gap::Section).scroll(Scroll::vertical()).show(ui, |ui, _| add(ui));
+}
+
+/// Ein Stapel mit dem üblichen Zeilenabstand, so breit wie der Platz.
+pub fn rows(ui: &mut Ui, mut add: impl FnMut(&mut Ui)) {
+    Stack::new().fill_width().gap(Gap::Stack).show(ui, |ui, _| add(ui));
+}
+
+/// Ein Hinweis in gedämpfter Schrift.
+pub fn muted(ui: &mut Ui, text: impl Into<String>) {
+    Text::new(text.into()).shade(craft::ui::display::Shade::Muted).show(ui);
 }
 
 /// Ein Badge-Ton: weiche Fläche in der Farbe des Tons.

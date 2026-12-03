@@ -8,7 +8,12 @@
 //! schwebt, setzt den Zeitpunkt, und alle zeigen dort eine Linie. Das
 //! Diagramm unter dem Zeiger zeigt dazu die genauen Werte.
 
-use craft::ui::style::StyleCx;
+use craft::theme::variant::Tone;
+use craft::theme::TypeRole;
+use craft::ui::contract::{Gap, Pad, Props as _, Show as _, ShowContainer as _};
+use craft::ui::display::{Elide, Shade, Text};
+use craft::ui::layout_components::{Row, Stack};
+use craft::ui::style::{StyleCx, SurfaceKind};
 use egui::{Color32, Pos2, Sense, Stroke, Ui, Vec2};
 use llmc_core::human_bytes;
 
@@ -44,7 +49,6 @@ pub struct Inks {
     pub panel: Color32,
     pub border: Color32,
     pub grid: Color32,
-    pub text: Color32,
     pub muted: Color32,
     pub cursor: Color32,
     pub warn: Color32,
@@ -64,7 +68,6 @@ impl Inks {
                 panel: c32(c.surface.sunken),
                 border: c32(c.line.border),
                 grid: c32(c.line.divider),
-                text: c32(c.text.normal),
                 muted: c32(c.text.muted),
                 cursor: c32(c.overlay.line),
                 warn: c32(c.status.warn.solid),
@@ -97,15 +100,24 @@ impl Chart<'_> {
     /// Diagramme; zurück kommt der Zeitpunkt unter dem Zeiger, falls er über
     /// diesem Diagramm steht.
     pub fn show(self, ui: &mut Ui, inks: &Inks, cursor: Option<u64>, describe_time: &dyn Fn(u64) -> String) -> Option<u64> {
+        let mut out = None;
+        Stack::new().fill_width().surface(SurfaceKind::Panel).pad(Pad::Roomy).gap(Gap::Stack).id_salt(self.title).show(ui, |ui, _| {
+            out = self.plot(ui, inks, cursor, describe_time);
+        });
+        out
+    }
+
+    fn plot(&self, ui: &mut Ui, inks: &Inks, cursor: Option<u64>, describe_time: &dyn Fn(u64) -> String) -> Option<u64> {
         // Kopfzeile: Titel, Legende, aktueller Wert.
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(self.title).strong().color(inks.text));
-            for s in &self.series {
-                ui.add_space(8.0);
-                let (r, _) = ui.allocate_exact_size(Vec2::new(10.0, 10.0), Sense::hover());
-                ui.painter().rect_filled(r, 2.0, inks.series[s.color % 8]);
+        Row::new().fill_width().wrap(true).gap(Gap::Section).show(ui, |ui, _| {
+            Text::new(self.title.to_string()).role(TypeRole::BodyStrong).show(ui);
+            for (i, s) in self.series.iter().enumerate() {
                 let now = s.values.iter().rev().flatten().next().map(|v| self.unit.format(*v)).unwrap_or_else(|| "—".into());
-                ui.label(egui::RichText::new(format!("{} {now}", s.name)).color(inks.muted));
+                Row::new().gap(Gap::Item).id_salt(("legend", i)).show(ui, |ui, _| {
+                    let (r, _) = ui.allocate_exact_size(Vec2::new(10.0, 10.0), Sense::hover());
+                    ui.painter().rect_filled(r, 2.0, inks.series[s.color % 8]);
+                    Text::new(format!("{} {now}", s.name)).shade(Shade::Muted).show(ui);
+                });
             }
         });
 
@@ -256,21 +268,15 @@ fn fill_under(painter: &egui::Painter, points: &[Pos2], base: f32, color: Color3
     painter.add(egui::Shape::mesh(mesh));
 }
 
-/// Fläche einer Kachel in der Übersicht.
-pub fn tile(ui: &mut Ui, inks: &Inks, width: f32, title: &str, value: &str, detail: &str, warn: bool) {
-    egui::Frame::new()
-        .fill(inks.panel)
-        .stroke(Stroke::new(1.0, if warn { inks.warn } else { inks.border }))
-        .corner_radius(6.0)
-        .inner_margin(egui::Margin::symmetric(10, 8))
-        .show(ui, |ui| {
-            ui.set_width(width);
-            ui.vertical(|ui| {
-                ui.label(egui::RichText::new(title).color(inks.muted));
-                ui.label(egui::RichText::new(value).size(22.0).strong().color(inks.text));
-                ui.add(egui::Label::new(egui::RichText::new(detail).color(inks.muted)).truncate());
-            });
-        });
+/// Eine Kachel der Übersicht: Name, großer Wert, eine Zeile dazu. Die Kacheln
+/// einer Reihe teilen sich die Breite.
+pub fn tile(ui: &mut Ui, title: &str, value: &str, detail: &str, warn: bool) {
+    Stack::new().fill_width().surface(SurfaceKind::Panel).pad(Pad::Roomy).gap(Gap::Tight).id_salt(title).show(ui, |ui, _| {
+        Text::new(title.to_string()).role(TypeRole::Label).shade(Shade::Muted).show(ui);
+        Text::new(value.to_string()).role(TypeRole::Heading).elide(Elide::End).show(ui);
+        let detail = Text::new(detail.to_string()).role(TypeRole::Caption).elide(Elide::End);
+        if warn { detail.tone(Tone::Warn) } else { detail.shade(Shade::Muted) }.show(ui);
+    });
 }
 
 #[cfg(test)]

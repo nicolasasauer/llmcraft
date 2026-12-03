@@ -1,6 +1,7 @@
 //! Das Fenster: Optionsleiste mit den Bereichen, der Körper des gewählten
 //! Bereichs und die Statusleiste mit Grafikspeicher und Backends.
 
+use crate::home::{Go, Home, Loading};
 use crate::library::Library;
 use crate::monitor::{MonitorView, Recorder};
 use crate::state::{Loadable, Shared};
@@ -27,8 +28,9 @@ use std::time::Duration;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum View {
-    Library,
     #[default]
+    Home,
+    Library,
     Workbench,
     Monitor,
     System,
@@ -87,6 +89,7 @@ pub struct App {
     core: Core,
     env: RootEnv,
     view: View,
+    home: Home,
     library: Library,
     workbench: Workbench,
     monitor: MonitorView,
@@ -132,9 +135,10 @@ impl App {
         core.refresh_models();
         core.refresh_health();
 
-        let mut env = RootEnv::default();
+        let mut env = RootEnv::default().library_theme(theme());
         env.mode = craft::theme::ModeChoice::System;
         App {
+            home: Home::new(core.clone()),
             library: Library::new(core.clone()),
             workbench: Workbench::new(core.clone()),
             monitor: MonitorView::new(core.clone()),
@@ -163,6 +167,7 @@ impl App {
             .least_width(LeastWidth::SideMenu)
             .show(ui, |ui, _| {
                 for (view, icon, label) in [
+                    (View::Home, "home", "Start"),
                     (View::Workbench, "note", "Chat"),
                     (View::Library, "layers", "Modelle"),
                     (View::Monitor, "chart_line", "Monitor"),
@@ -237,8 +242,31 @@ impl App {
         });
     }
 
+    fn home(&mut self, ui: &mut Ui) {
+        // Eine Antwort kann fertig werden, während die Startseite offen ist.
+        self.workbench.collect_finished_turn();
+        let downloads: Vec<Loading> = self.library.running_downloads();
+        match self.home.ui(ui, self.workbench.chats(), &downloads) {
+            Some(Go::Model(model)) => {
+                self.workbench.select_model(model);
+                self.view = View::Workbench;
+            }
+            Some(Go::Chat(id)) => {
+                self.workbench.show_chat(id);
+                self.view = View::Workbench;
+            }
+            Some(Go::NewChat) => {
+                self.workbench.start_new_chat();
+                self.view = View::Workbench;
+            }
+            Some(Go::Library) => self.view = View::Library,
+            None => {}
+        }
+    }
+
     fn body(&mut self, ui: &mut Ui) {
         match self.view {
+            View::Home => self.home(ui),
             View::Library => self.library.ui(ui),
             View::Workbench => self.workbench.ui(ui),
             View::Monitor => self.monitor.ui(ui),
@@ -267,6 +295,17 @@ impl ShellApp for App {
         self.core.rt.block_on(async move { engine.shutdown().await });
         CloseDecision::Close
     }
+}
+
+/// Das Theme der Suite mit weißem Fensterhintergrund im hellen Modus: Die
+/// Karten heben sich als getönte Flächen davon ab. Dunkel bleibt, wie es ist.
+fn theme() -> Arc<craft::theme::ThemeDef> {
+    let suite = craft::theme::ThemeId::suite_default();
+    let mut def = craft::theme::builtins().iter().find(|t| t.id == suite).cloned().expect("das Theme der Suite ist eingebaut");
+    def.id = craft::theme::ThemeId::parse_user("llmcraft").expect("gültige Theme-ID");
+    def.name = "LLM Craft".to_string();
+    def.pins.light.colors.insert(craft::theme::ColorToken::SurfaceBackground, craft::theme::Rgba::WHITE);
+    Arc::new(def)
 }
 
 /// Ein Eintrag der Seitenleiste; `true`, wenn er geklickt wurde.

@@ -5,10 +5,10 @@ mod parse;
 pub use parse::*;
 
 use llmc_core::Fact;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// Datentyp des KV-Caches (bestimmt die Bytes pro Wert).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum KvType {
     #[default]

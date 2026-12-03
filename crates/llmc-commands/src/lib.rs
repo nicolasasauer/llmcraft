@@ -14,18 +14,31 @@
 //! [`Ctx::progress`] und lassen sich über [`Ctx::cancel`] oder durch Fallenlassen
 //! der Future abbrechen. Unsichere Werte reisen als [`llmc_core::Fact`].
 
+pub mod bench;
 mod chat;
 mod doctor;
+mod embed;
+mod gguf;
 mod hub;
 mod links;
 mod models;
+mod pull;
+mod residency;
 pub mod schema;
+pub mod target;
+mod web;
 
+pub use bench::{bench, BenchArgs, BenchPoint, BenchReport, BenchRun, Stat};
 pub use chat::{chat, ChatArgs, ChatResult};
 pub use doctor::{doctor, DoctorArgs, DoctorReport};
-pub use hub::{search, SearchArgs};
+pub use embed::{embed, EmbedArgs, EmbedResult};
+pub use gguf::{fit, info, FitArgs, FitResult, InfoArgs, InfoResult};
+pub use hub::{files, search, FileRow, FilesArgs, FilesResult, SearchArgs};
 pub use links::{links, Links, LinksArgs};
 pub use models::{models, ModelsArgs};
+pub use pull::{pull, Checksum, PullArgs, PullResult, PulledFile};
+pub use residency::{load, pin, unload, unpin, LoadArgs, LoadResult, ModelArgs, PinResult, UnloadResult};
+pub use web::{web_fetch, web_fetch_with, web_search, web_search_with, WebFetchArgs, WebSearchArgs};
 pub use tokio_util::sync::CancellationToken;
 
 use async_trait::async_trait;
@@ -86,6 +99,9 @@ pub enum Progress {
     Chat { event: Event },
     /// Übertragene Bytes, z. B. beim Herunterladen.
     Bytes { done: u64, total: Fact<u64>, note: Option<String> },
+    /// Stand einer Bench: Lauf `run` von `runs` bei Kontextlänge `context`
+    /// (`run` 0 ist der Aufwärmlauf); `step` von `steps` über alle Läufe.
+    Bench { context: u32, run: u32, runs: u32, step: u32, steps: u32, note: String },
 }
 
 /// Was ein Befehl bewirken kann. Grundlage für Freigaberegeln.
@@ -235,8 +251,20 @@ impl Registry {
         r.add(Box::new(links::Cmd));
         r.add(Box::new(doctor::Cmd));
         r.add(Box::new(models::Cmd));
+        r.add(Box::new(embed::Cmd));
         r.add(Box::new(hub::SearchCmd));
+        r.add(Box::new(hub::FilesCmd));
+        r.add(Box::new(gguf::InfoCmd));
+        r.add(Box::new(gguf::FitCmd));
+        r.add(Box::new(pull::PullCmd));
         r.add(Box::new(chat::Cmd));
+        r.add(Box::new(residency::LoadCmd));
+        r.add(Box::new(residency::UnloadCmd));
+        r.add(Box::new(residency::PinCmd));
+        r.add(Box::new(residency::UnpinCmd));
+        r.add(Box::new(bench::Cmd));
+        r.add(Box::new(web::SearchCmd));
+        r.add(Box::new(web::FetchCmd));
         r
     }
 
@@ -306,6 +334,37 @@ mod tests {
         }
     }
 
+    #[test]
+    fn required_fields_are_declared_properties() {
+        for s in Registry::with_defaults().list() {
+            let props = s.params["properties"].as_object().unwrap();
+            for r in s.params["required"].as_array().into_iter().flatten() {
+                assert!(props.contains_key(r.as_str().unwrap()), "{}: {r}", s.id);
+            }
+        }
+    }
+
+    #[test]
+    fn new_commands_are_registered_with_their_effect() {
+        let r = Registry::with_defaults();
+        let effect = |id: &str| r.get(id).unwrap_or_else(|| panic!("{id} fehlt")).spec().effect;
+        assert_eq!(effect("hub.files"), Effect::Network);
+        assert_eq!(effect("models.info"), Effect::Network);
+        assert_eq!(effect("models.fit"), Effect::Network);
+        assert_eq!(effect("models.pull"), Effect::Files);
+        let fit = r.get("models.fit").unwrap().spec().params;
+        assert_eq!(fit["properties"]["kv"]["enum"], json!(["f16", "q8_0", "q4_0"]));
+        assert_eq!(fit["required"], json!(["target"]));
+    }
+
+    #[tokio::test]
+    async fn missing_required_parameter_is_rejected() {
+        for id in ["hub.files", "models.info", "models.fit", "models.pull"] {
+            let e = Registry::with_defaults().run(id, json!({}), &ctx()).await.unwrap_err();
+            assert_eq!(e.kind, ErrorKind::InvalidArgs, "{id}");
+        }
+    }
+
     #[tokio::test]
     async fn unknown_command_is_not_found() {
         let e = Registry::with_defaults().run("gibt.es.nicht", Value::Null, &ctx()).await.unwrap_err();
@@ -328,6 +387,15 @@ mod tests {
         let r = Registry::with_defaults().batch(&steps, &ctx()).await;
         assert_eq!(r.results.len(), 1);
         assert_eq!(r.failed.unwrap().index, 1);
+    }
+
+    #[tokio::test]
+    async fn bench_rejects_zero_context_before_loading() {
+        let e = Registry::with_defaults()
+            .run("bench.run", json!({"model": "gibt-es-nicht", "contexts": [0]}), &ctx())
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::InvalidArgs);
     }
 
     #[tokio::test]

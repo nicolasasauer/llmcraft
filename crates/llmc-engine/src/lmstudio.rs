@@ -1,12 +1,17 @@
 //! Adapter für einen laufenden LM-Studio-Server (REST-API v0).
 
-use crate::sse::{base_metrics, pump_openai};
-use crate::{http, Backend, BackendHealth, ModelEntry, ModelState};
+use crate::sse::{base_metrics, openai_messages, openai_tools, pump_openai};
+use crate::{http, Backend, BackendHealth, EmbedError, EmbedMetrics, EmbedRequest, Embeddings, LoadReport, ModelEntry, ModelState};
 use async_trait::async_trait;
-use llmc_core::{ChatRequest, Event, Fact, GpuMode, Phase, Role};
+use llmc_core::{ChatRequest, Event, Fact, GpuMode, LoadOptions, Phase, Sampling};
 use serde_json::{json, Value};
 use std::time::Instant;
 use tokio::sync::mpsc;
+
+/// Abgelehnt statt still ignoriert: LM Studio verwaltet das Laden selbst.
+const LMS_RESIDENCY: &str = "LM Studio lädt, entlädt und hält Modelle nur selbst (`lms load` / `lms unload`, \
+                             Haltedauer in LM Studio einstellen); keep_alive, Vorwärmen und Anheften gehen über \
+                             dieses Backend nicht";
 
 pub struct LmStudio {
     base: String,
@@ -63,8 +68,6 @@ impl Backend for LmStudio {
             .raw_models()
             .await?
             .iter()
-            // Embedding-Modelle können nicht chatten.
-            .filter(|m| m["type"].as_str() != Some("embeddings"))
             .filter_map(|m| {
                 let id = m["id"].as_str()?.to_string();
                 let s = |k: &str, what: &str| {
@@ -83,10 +86,16 @@ impl Backend for LmStudio {
                         m["loaded_context_length"].as_u64().or(m["max_context_length"].as_u64()),
                         "LM Studio nennt die Kontextlänge nicht",
                     ),
+                    pinned: Fact::unsupported("LM Studio kennt kein Anheften"),
+                    keep_alive_remaining_s: Fact::unsupported("LM Studio meldet keine Haltedauer"),
                     thinking: Fact::unsupported("LM Studio meldet die Fähigkeit nicht"),
                     tools: match caps {
                         Some(c) => Fact::known(c.contains(&"tool_use")),
                         None => Fact::unsupported("LM Studio meldet keine Fähigkeiten"),
+                    },
+                    embedding: match m["type"].as_str() {
+                        Some(t) => Fact::known_with_note(t == "embeddings", format!("LM Studio: Typ {t:?}")),
+                        None => Fact::unsupported("LM Studio nennt den Typ nicht"),
                     },
                     path: None,
                     id,
@@ -95,9 +104,70 @@ impl Backend for LmStudio {
             .collect())
     }
 
+    async fn embed(&self, req: EmbedRequest) -> Result<Embeddings, EmbedError> {
+        if req.load.keep_alive.is_some() {
+            return Err(EmbedError::Unsupported(LMS_RESIDENCY.into()));
+        }
+        if req.load.context_length.is_some() || req.load.gpu != GpuMode::Auto {
+            return Err(EmbedError::Unsupported("LM Studio übernimmt Kontextlänge und GPU-Anteil nur beim Laden – \
+                        mit `lms load <modell> --context-length N` laden oder die Optionen weglassen"
+                .into()));
+        }
+        let start = Instant::now();
+        let info = self.raw_models().await?.into_iter().find(|m| m["id"].as_str() == Some(&req.model));
+        let was_loaded = info.as_ref().is_some_and(|m| m["state"].as_str() == Some("loaded"));
+        let body = json!({"model": req.model, "input": req.input});
+        let resp = self
+            .http
+            .post(format!("{}/api/v0/embeddings", self.base))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| format!("LM Studio nicht erreichbar: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(crate::http_embed_error(status, format!("LM Studio: HTTP {status}: {text}")));
+        }
+        let v: Value = resp.json().await.map_err(|e| format!("LM Studio: Antwort nicht lesbar: {e}"))?;
+        let (vectors, tokens) = crate::parse_openai_embeddings(&v, "LM Studio")?;
+        let total = crate::ms_since(start);
+        let mut m = EmbedMetrics::unknown("LM Studio meldet das nicht");
+        m.total_ms = Fact::known_with_note(total, "gemessen am Client");
+        m.load_ms = if was_loaded {
+            Fact::known_with_note(0.0, "war schon geladen")
+        } else {
+            Fact::unsupported("LM Studio meldet die Ladezeit nicht (in der Gesamtzeit enthalten)")
+        };
+        m.prompt_tokens = Fact::from_option(tokens, "LM Studio zählt die Tokens nicht (meldet 0)");
+        m.tokens_per_second = match tokens {
+            Some(n) if was_loaded && total > 0.0 => Fact::known_with_note(n as f64 / (total / 1000.0), "aus der Gesamtzeit"),
+            _ => Fact::unsupported("LM Studio meldet keine Rechenzeit"),
+        };
+        m.pooling = Fact::unsupported("LM Studio nennt das Pooling nicht");
+        let dimensions = vectors.first().map(Vec::len).unwrap_or(0);
+        Ok(Embeddings { vectors, dimensions, metrics: m, notes: Vec::new() })
+    }
+
+    async fn load(&self, _model: &str, _opts: &LoadOptions, _pin: bool) -> Result<LoadReport, String> {
+        Err(LMS_RESIDENCY.into())
+    }
+
+    async fn unload(&self, _model: &str) -> Result<bool, String> {
+        Err(LMS_RESIDENCY.into())
+    }
+
+    async fn set_pinned(&self, _model: &str, _pinned: bool) -> Result<(), String> {
+        Err(LMS_RESIDENCY.into())
+    }
+
     async fn chat(&self, req: ChatRequest, tx: mpsc::Sender<Event>) {
         // Abgelehnt statt still ignoriert: LM Studio übernimmt Kontext und GPU
         // nur beim Laden, nicht pro Anfrage.
+        if req.load.keep_alive.is_some() {
+            let _ = tx.send(Event::Error { message: LMS_RESIDENCY.into() }).await;
+            return;
+        }
         if req.load.context_length.is_some() || req.load.gpu != GpuMode::Auto {
             let _ = tx
                 .send(Event::Error {
@@ -116,34 +186,16 @@ impl Backend for LmStudio {
             .and_then(|l| l.into_iter().find(|m| m["id"].as_str() == Some(&req.model)))
             .is_some_and(|m| m["state"].as_str() == Some("loaded"));
 
-        let messages: Vec<Value> = req
-            .messages
-            .iter()
-            .map(|m| {
-                let role = match m.role {
-                    Role::System => "system",
-                    Role::User => "user",
-                    Role::Assistant => "assistant",
-                };
-                json!({"role": role, "content": m.content})
-            })
-            .collect();
-        let mut body = json!({"model": req.model, "messages": messages, "stream": true});
-        let s = &req.sampling;
-        if let Some(t) = s.temperature {
-            body["temperature"] = json!(t);
+        let mut body = json!({"model": req.model, "messages": openai_messages(&req.messages), "stream": true});
+        if !req.tools.is_empty() {
+            body["tools"] = openai_tools(&req.tools);
         }
-        if let Some(p) = s.top_p {
-            body["top_p"] = json!(p);
-        }
-        if let Some(n) = s.max_tokens {
-            body["max_tokens"] = json!(n);
-        }
-        if let Some(seed) = s.seed {
-            body["seed"] = json!(seed);
-        }
-        if !s.stop.is_empty() {
-            body["stop"] = json!(s.stop);
+        match sampling_fields(&req.sampling) {
+            Ok(m) => body.as_object_mut().expect("Objekt").extend(m),
+            Err(message) => {
+                let _ = tx.send(Event::Error { message }).await;
+                return;
+            }
         }
 
         let resp = match self.http.post(format!("{}/api/v0/chat/completions", self.base)).json(&body).send().await {
@@ -188,5 +240,47 @@ impl Backend for LmStudio {
                 let _ = tx.send(Event::Error { message: e }).await;
             }
         }
+    }
+}
+
+/// Sampling-Felder für LM Studio. Dokumentiert sind `top_k` und
+/// `repeat_penalty`, nicht aber `min_p` und `repeat_last_n`: Die lehnen wir
+/// ab, statt sie still wirkungslos mitzuschicken.
+fn sampling_fields(s: &Sampling) -> Result<serde_json::Map<String, Value>, String> {
+    if s.min_p.is_some() {
+        return Err("LM Studio unterstützt min_p nicht; bitte ohne min_p senden".into());
+    }
+    if s.repeat_last_n.is_some() {
+        return Err("LM Studio unterstützt kein Fenster für die Wiederholungsstrafe (repeat_last_n), nur repeat_penalty".into());
+    }
+    let mut m = serde_json::Map::new();
+    let mut put = |k: &str, v: Option<Value>| {
+        if let Some(v) = v {
+            m.insert(k.into(), v);
+        }
+    };
+    put("temperature", s.temperature.map(|x| json!(x)));
+    put("top_p", s.top_p.map(|x| json!(x)));
+    put("top_k", s.top_k.map(|x| json!(x)));
+    put("repeat_penalty", s.repeat_penalty.map(|x| json!(x)));
+    put("max_tokens", s.max_tokens.map(|x| json!(x)));
+    put("seed", s.seed.map(|x| json!(x)));
+    put("stop", (!s.stop.is_empty()).then(|| json!(s.stop)));
+    Ok(m)
+}
+
+#[cfg(test)]
+mod sampling_tests {
+    use super::sampling_fields;
+    use llmc_core::Sampling;
+    use serde_json::json;
+
+    #[test]
+    fn field_names_and_rejections() {
+        let m = sampling_fields(&Sampling { top_k: Some(20), repeat_penalty: Some(1.1), ..Default::default() }).unwrap();
+        assert_eq!(m["top_k"], json!(20));
+        assert_eq!(m["repeat_penalty"], json!(1.1f32));
+        assert!(sampling_fields(&Sampling { min_p: Some(0.05), ..Default::default() }).unwrap_err().contains("min_p"));
+        assert!(sampling_fields(&Sampling { repeat_last_n: Some(64), ..Default::default() }).unwrap_err().contains("repeat_last_n"));
     }
 }

@@ -53,6 +53,13 @@ pub struct Workbench {
     turn: Option<(Shared<Turn>, tokio::task::JoinHandle<()>)>,
     system_prompt: String,
     temperature: f64,
+    /// Eigene Sampling-Werte statt der Vorgaben des Backends.
+    custom_sampling: bool,
+    top_p: f64,
+    top_k: f64,
+    min_p: f64,
+    repeat_penalty: f64,
+    repeat_last_n: f64,
     ctx_len: u32,
     gpu: GpuMode,
     think: Think,
@@ -70,6 +77,13 @@ impl Workbench {
             turn: None,
             system_prompt: String::new(),
             temperature: 0.7,
+            // Startwerte wie bei llama.cpp; gesendet nur mit „eigene Werte“.
+            custom_sampling: false,
+            top_p: 0.95,
+            top_k: 40.0,
+            min_p: 0.05,
+            repeat_penalty: 1.0,
+            repeat_last_n: 64.0,
             ctx_len: 0,
             gpu: GpuMode::Auto,
             think: Think::Auto,
@@ -198,9 +212,10 @@ impl Workbench {
                             .sizing(Sizing::FillWidth)
                             .show(ui);
                     });
-                    Field::new(format!("Temperatur: {:.2}", self.temperature)).layout(FieldLayout::Above).show(ui, |ui, _| {
+                    Field::new(format!("Temperatur: {:.2}", self.temperature)).id_salt("temperature").layout(FieldLayout::Above).show(ui, |ui, _| {
                         Slider::new(Bind::bound(&mut self.temperature), 0.0..=2.0).sizing(Sizing::FillWidth).show(ui);
                     });
+                    self.sampling_controls(ui);
                     Field::new("Kontext").layout(FieldLayout::Above).show(ui, |ui, _| {
                         Select::new("Kontext", Bind::bound(&mut self.ctx_len), &ctx_entries).sizing(Sizing::FillWidth).show(ui);
                     });
@@ -219,6 +234,59 @@ impl Workbench {
                 }
             });
         });
+    }
+
+    /// top-p, top-k, min-p und Wiederholungsstrafe; eingeklappt hinter „Vorgabe des Backends“.
+    /// Die Felder gehören in die Feldgruppe der Einstellungen.
+    fn sampling_controls(&mut self, ui: &mut Ui) {
+        let entries = [Entry::new(false, "Vorgabe des Backends"), Entry::new(true, "eigene Werte")];
+        Field::new("Sampling").layout(FieldLayout::Above).show(ui, |ui, _| {
+            Select::new("Sampling", Bind::bound(&mut self.custom_sampling), &entries).sizing(Sizing::FillWidth).show(ui);
+        });
+        if !self.custom_sampling {
+            return;
+        }
+        let lmstudio = self.model.starts_with("lmstudio/");
+        Field::new(format!("top-p: {:.2}", self.top_p)).id_salt("top-p").layout(FieldLayout::Above).show(ui, |ui, _| {
+            Slider::new(Bind::bound(&mut self.top_p), 0.0..=1.0).step(0.01).sizing(Sizing::FillWidth).show(ui);
+        });
+        let top_k = if self.top_k == 0.0 { "top-k: aus".to_string() } else { format!("top-k: {}", self.top_k as u32) };
+        Field::new(top_k).id_salt("top-k").layout(FieldLayout::Above).show(ui, |ui, _| {
+            Slider::new(Bind::bound(&mut self.top_k), 0.0..=200.0).step(1.0).sizing(Sizing::FillWidth).show(ui);
+        });
+        if !lmstudio {
+            Field::new(format!("min-p: {:.2}", self.min_p)).id_salt("min-p").layout(FieldLayout::Above).show(ui, |ui, _| {
+                Slider::new(Bind::bound(&mut self.min_p), 0.0..=0.5).step(0.01).sizing(Sizing::FillWidth).show(ui);
+            });
+        }
+        let penalty =
+            if self.repeat_penalty == 1.0 { "Wiederholungsstrafe: aus".to_string() } else { format!("Wiederholungsstrafe: {:.2}", self.repeat_penalty) };
+        Field::new(penalty).id_salt("repeat-penalty").layout(FieldLayout::Above).show(ui, |ui, _| {
+            Slider::new(Bind::bound(&mut self.repeat_penalty), 0.5..=2.0).step(0.01).sizing(Sizing::FillWidth).show(ui);
+        });
+        if !lmstudio {
+            Field::new(format!("Strafe gilt für die letzten {} Tokens", self.repeat_last_n as u32)).id_salt("repeat-last-n").layout(FieldLayout::Above).show(
+                ui,
+                |ui, _| {
+                    Slider::new(Bind::bound(&mut self.repeat_last_n), 0.0..=512.0).step(8.0).sizing(Sizing::FillWidth).show(ui);
+                },
+            );
+        } else {
+            Notice::new(Tone::Info, "LM Studio kennt weder min-p noch ein Fenster für die Strafe; beides wird nicht gesendet.").show(ui);
+        }
+    }
+
+    fn sampling(&self) -> Sampling {
+        let mut s = Sampling { temperature: Some(self.temperature as f32), ..Default::default() };
+        if self.custom_sampling {
+            let lmstudio = self.model.starts_with("lmstudio/");
+            s.top_p = Some(self.top_p as f32);
+            s.top_k = Some(self.top_k.round() as u32);
+            s.min_p = (!lmstudio).then_some(self.min_p as f32);
+            s.repeat_penalty = Some(self.repeat_penalty as f32);
+            s.repeat_last_n = (!lmstudio).then_some(self.repeat_last_n.round() as u32);
+        }
+        s
     }
 
     fn collect_finished_turn(&mut self) {
@@ -272,13 +340,14 @@ impl Workbench {
         let req = ChatRequest {
             model: entry.id.clone(),
             messages: history,
-            sampling: Sampling { temperature: Some(self.temperature as f32), ..Default::default() },
-            load: LoadOptions { context_length: (self.ctx_len > 0).then_some(self.ctx_len), gpu: self.gpu },
+            sampling: self.sampling(),
+            load: LoadOptions { context_length: (self.ctx_len > 0).then_some(self.ctx_len), gpu: self.gpu, keep_alive: None },
             think: match self.think {
                 Think::Auto => None,
                 Think::On => Some(true),
                 Think::Off => Some(false),
             },
+            tools: Vec::new(),
         };
 
         let turn: Shared<Turn> = Shared::default();
@@ -301,6 +370,8 @@ impl Workbench {
                         t.error = Some(message);
                         t.done = true;
                     }
+                    // Die Werkbank schickt (noch) keine Tools mit.
+                    Event::ToolCall { .. } | Event::ToolResult { .. } | Event::ApprovalNeeded { .. } => {}
                 }
                 drop(t);
                 ctx.request_repaint();
@@ -357,6 +428,7 @@ fn message(ui: &mut Ui, index: usize, role: Role, text: &str, reasoning: &str, m
         Role::User => "Du",
         Role::Assistant => "Modell",
         Role::System => "System",
+        Role::Tool => "Tool",
     };
     // Die eigene Nachricht steht auf einer abgesetzten Fläche, die Antwort frei.
     let mut bubble = Stack::new().fill_width().gap(Gap::Tight).id_salt(("message", index));

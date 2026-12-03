@@ -1,4 +1,5 @@
-//! `app.doctor`: prüft Backends, GPU, Speicher, Modellordner und Hugging Face.
+//! `app.doctor`: prüft Backends, GPU, Speicher, Modellordner, Hugging Face und
+//! die Web-Recherche.
 //! Ein fehlendes Backend ist kein Abbruchgrund; der Bericht nennt, was fehlt.
 
 use crate::{command, schema, CmdError, Ctx, Effect};
@@ -24,6 +25,8 @@ pub struct DoctorReport {
     /// Grund, wenn Hugging Face nicht erreichbar ist.
     pub huggingface_error: Option<String>,
     pub hf_token_set: bool,
+    /// Web-Recherche: SearXNG gesetzt und erreichbar, Seitenabruf freigegeben.
+    pub research: llmc_web::ResearchHealth,
 }
 
 impl DoctorReport {
@@ -34,11 +37,13 @@ impl DoctorReport {
 }
 
 pub async fn doctor(ctx: &Ctx, _args: DoctorArgs) -> Result<DoctorReport, CmdError> {
-    let (backends, hf, local, gpus) = tokio::join!(
+    let web = llmc_web::Config::from_env();
+    let (backends, hf, local, gpus, research) = tokio::join!(
         ctx.engine.health(),
         hf_reachable(),
         tokio::task::spawn_blocking(llmc_engine::local_models),
         tokio::task::spawn_blocking(llmc_hw::gpus),
+        llmc_web::health(&web),
     );
     let gpus = gpus.map_err(|e| CmdError::failed(format!("GPU-Erkennung: {e}")))?;
     Ok(DoctorReport {
@@ -51,6 +56,7 @@ pub async fn doctor(ctx: &Ctx, _args: DoctorArgs) -> Result<DoctorReport, CmdErr
         huggingface_reachable: hf.is_ok(),
         huggingface_error: hf.err(),
         hf_token_set: std::env::var("HF_TOKEN").is_ok_and(|t| !t.trim().is_empty()),
+        research,
     })
 }
 
@@ -71,7 +77,7 @@ command!(
     Cmd,
     "app.doctor",
     "Diagnose",
-    "Prüft Backends (eigene Engine; optional llama.cpp, Ollama, LM Studio), GPU, Arbeitsspeicher, Modellordner und Hugging Face und nennt, was fehlt.",
+    "Prüft Backends (eigene Engine; optional llama.cpp, Ollama, LM Studio), GPU, Arbeitsspeicher, Modellordner, Hugging Face und die Web-Recherche (SearXNG, Seitenabruf) und nennt, was fehlt.",
     Effect::Network,
     schema::object(json!({}), &[]),
     doctor

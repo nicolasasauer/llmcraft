@@ -16,11 +16,13 @@ llmc-hub = { path = "crates/llmc-hub" }
 llmc-engine = { path = "crates/llmc-engine" }
 llmc-infer = { path = "crates/llmc-infer" }
 llmc-commands = { path = "crates/llmc-commands" }
+llmc-web = { path = "crates/llmc-web" }
 
 anyhow = "1"
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# Schlüsselreihenfolge erhalten: Tool-Schemas gehen so ins Prompt, wie der Client sie schickt.
+serde_json = { version = "1", features = ["preserve_order"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "time", "io-util", "io-std", "sync", "fs", "signal"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 futures-util = "0.3"

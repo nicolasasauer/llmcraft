@@ -241,6 +241,20 @@ impl KvCache {
 /// Tokens pro Rechenschritt beim Einlesen des Prompts.
 const BATCH: usize = 32;
 
+/// Was ein Rechenschritt zurückgeben soll.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Want {
+    /// Nichts (nur den Cache füllen).
+    Nothing,
+    /// Logits des letzten Tokens.
+    LastLogits,
+    /// Logits aller Tokens.
+    AllLogits,
+    /// Verborgene Zustände aller Tokens nach der letzten Normierung, ohne
+    /// Ausgabematrix (wie `result_norm` in llama.cpp; Grundlage der Embeddings).
+    Hidden,
+}
+
 impl Model {
     pub fn load(path: &Path) -> Result<Self, String> {
         crate::f16::warm_up();
@@ -410,7 +424,13 @@ impl Model {
             let chunks: Vec<&[u32]> = tokens.chunks(BATCH).collect();
             for (ci, chunk) in chunks.iter().enumerate() {
                 let last = ci + 1 == chunks.len();
-                let want = if all { Some(true) } else if last { Some(false) } else { None };
+                let want = if all {
+                    Want::AllLogits
+                } else if last {
+                    Want::LastLogits
+                } else {
+                    Want::Nothing
+                };
                 if let Some(l) = self.forward_batch(chunk, cache, want)? {
                     if all {
                         out.extend(l);
@@ -428,9 +448,26 @@ impl Model {
         self.check_input(tokens, cache)?;
         crate::pool().install(|| {
             for chunk in tokens.chunks(BATCH) {
-                self.forward_batch(chunk, cache, None)?;
+                self.forward_batch(chunk, cache, Want::Nothing)?;
             }
             Ok(())
+        })
+    }
+
+    /// Rechnet `tokens` ab Position `cache.len` und gibt die verborgenen
+    /// Zustände aller Tokens nach der letzten Normierung zurück
+    /// (`tokens.len() × n_embd`, zeilenweise). Daraus entstehen Embeddings.
+    pub fn hidden(&self, tokens: &[u32], cache: &mut KvCache) -> Result<Vec<f32>, String> {
+        self.check_input(tokens, cache)?;
+        if tokens.is_empty() {
+            return Err("keine Tokens zu rechnen".into());
+        }
+        crate::pool().install(|| {
+            let mut out = Vec::with_capacity(tokens.len() * self.cfg.n_embd);
+            for chunk in tokens.chunks(BATCH) {
+                out.extend(self.forward_batch(chunk, cache, Want::Hidden)?.unwrap_or_default());
+            }
+            Ok(out)
         })
     }
 
@@ -444,8 +481,7 @@ impl Model {
         Ok(())
     }
 
-    /// `want`: `None` keine Logits, `Some(false)` nur das letzte Token, `Some(true)` alle.
-    fn forward_batch(&self, tokens: &[u32], cache: &mut KvCache, want: Option<bool>) -> Result<Option<Vec<f32>>, String> {
+    fn forward_batch(&self, tokens: &[u32], cache: &mut KvCache, want: Want) -> Result<Option<Vec<f32>>, String> {
         let c = &self.cfg;
         let n = tokens.len();
         let d = c.n_embd;
@@ -603,13 +639,19 @@ impl Model {
         }
         cache.len += n;
 
-        let Some(all_rows) = want else { return Ok(None) };
-        let rows: Vec<usize> = if all_rows { (0..n).collect() } else { vec![n - 1] };
+        let rows: Vec<usize> = match want {
+            Want::Nothing => return Ok(None),
+            Want::LastLogits => vec![n - 1],
+            Want::AllLogits | Want::Hidden => (0..n).collect(),
+        };
         let mut xs = Vec::with_capacity(rows.len() * d);
         for &r in &rows {
             let mut row = x[r * d..(r + 1) * d].to_vec();
             rms_norm(&mut row, &self.output_norm, c.eps);
             xs.extend(row);
+        }
+        if want == Want::Hidden {
+            return Ok(Some(xs));
         }
         let mut logits = vec![0f32; rows.len() * c.n_vocab];
         matmul(&self.mat(&self.output), &Acts::new(&xs, rows.len(), true), &mut logits);

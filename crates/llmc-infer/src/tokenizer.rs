@@ -69,6 +69,9 @@ pub struct Tokenizer {
     specials: Vec<(String, u32)>,
     pub bos: Option<u32>,
     pub add_bos: bool,
+    pub eos: Option<u32>,
+    /// Das Modell will am Ende ein EOS-Token (z. B. Embedding-Modelle mit Last-Token-Pooling).
+    pub add_eos: bool,
     add_space_prefix: bool,
     /// Tokens, bei denen die Antwort endet.
     pub eog: Vec<u32>,
@@ -144,6 +147,8 @@ impl Tokenizer {
         let id = |k: &str| g.u64(k).map(|v| v as u32).filter(|&v| (v as usize) < n);
         let bos = id("tokenizer.ggml.bos_token_id");
         let add_bos = g.bool("tokenizer.ggml.add_bos_token").unwrap_or(kind == Kind::Spm || pre == Pre::Llama3) && bos.is_some();
+        let eos = id("tokenizer.ggml.eos_token_id");
+        let add_eos = g.bool("tokenizer.ggml.add_eos_token").unwrap_or(false) && eos.is_some();
         let add_space_prefix = g.bool("tokenizer.ggml.add_space_prefix").unwrap_or(kind == Kind::Spm);
 
         let mut eog: Vec<u32> = ["tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id", "tokenizer.ggml.eom_token_id"]
@@ -189,6 +194,8 @@ impl Tokenizer {
             specials,
             bos,
             add_bos,
+            eos,
+            add_eos,
             add_space_prefix,
             eog,
             unk,

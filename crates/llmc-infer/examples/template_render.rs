@@ -7,11 +7,11 @@ fn main() {
     let with_sys = a.get(3).map(String::as_str) != Some("nosys");
     let c = ChatTemplate::detect(Some(&t), |_| false);
     let mut msgs = vec![];
-    if with_sys { msgs.push(Msg { role: Role::System, content: "Du bist hilfreich." }); }
+    if with_sys { msgs.push(Msg::new(Role::System, "Du bist hilfreich.")); }
     msgs.extend([
-        Msg { role: Role::User, content: "Hallo!" },
-        Msg { role: Role::Assistant, content: "Hi, wie kann ich helfen?" },
-        Msg { role: Role::User, content: "Was ist 2+2?" },
+        Msg::new(Role::User, "Hallo!"),
+        Msg::new(Role::Assistant, "Hi, wie kann ich helfen?"),
+        Msg::new(Role::User, "Was ist 2+2?"),
     ]);
     let p = c.render(&msgs, think);
     print!("{}", p.parts.iter().map(|(t, _)| t.as_str()).collect::<String>());

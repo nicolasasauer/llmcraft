@@ -1,10 +1,15 @@
-//! Chat: oben das Modell und sein Stand, in der Mitte der Verlauf in einer
-//! lesbaren Spalte, unten die Eingabe. Die Einstellungen klappen rechts auf.
+//! Chat: links die gespeicherten Chats, in der Mitte oben das Modell und sein
+//! Stand, darunter der Verlauf in einer lesbaren Spalte und die Eingabe. Die
+//! Einstellungen klappen rechts auf.
+//!
+//! Die Datenbank ist die Wahrheit (`llmc-store`): Die Frage wird gespeichert,
+//! bevor die Anfrage rausgeht, die Antwort während des Streams fortgeschrieben.
+//! Der Verlauf wird nach jeder Antwort aus der Datenbank neu gelesen.
 
 use crate::app::{muted, soft, Core};
 use crate::state::Shared;
 use craft::behavior::{ColumnWidth, IconId};
-use craft::theme::variant::{Tone, Variant};
+use craft::theme::variant::{Emphasis, Tone, Variant};
 use craft::theme::TypeRole;
 use craft::ui::buttons::{Button, IconButton, ToggleButton};
 use craft::ui::contract::{
@@ -16,34 +21,37 @@ use craft::ui::layout::empty_cell;
 use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::notices::Notice;
 use craft::ui::pickers::Select;
-use craft::ui::primitives::SubmitKey;
+use craft::ui::primitives::{HAlign, SubmitKey};
 use craft::ui::sections::{Panel, Section};
 use craft::ui::style::SurfaceKind;
 use craft::ui::text::{SelectableText, TextField};
 use craft::ui::value_drag::Slider;
 use egui::Ui;
 use futures_util::StreamExt;
-use llmc_core::{ChatMessage, ChatRequest, Event, GpuMode, LoadOptions, Metrics, Phase, Role, Sampling};
-use llmc_engine::ModelState;
+use llmc_core::{ChatRequest, Event, GpuMode, LoadOptions, Metrics, Phase, Role, Sampling};
+use llmc_engine::{ModelEntry, ModelState};
+use llmc_store::{AnswerWriter, ChatId, ChatSummary, MessageId, RequestSettings, Status, Store, StoredMessage};
 use std::cell::Cell;
+use std::sync::Arc;
 
+/// Live-Stand der laufenden Antwort für die Anzeige. Gespeichert wird
+/// parallel über den [`AnswerWriter`].
 #[derive(Clone, Default)]
 struct Turn {
     phase: Option<(Phase, Option<String>)>,
     waited: u32,
     text: String,
     reasoning: String,
-    metrics: Option<Metrics>,
-    error: Option<String>,
+    /// Schreibfehler der Datenbank, falls einer auftrat.
+    save_error: Option<String>,
     done: bool,
 }
 
-struct Msg {
-    role: Role,
-    text: String,
-    reasoning: String,
-    metrics: Option<Metrics>,
-    error: Option<String>,
+struct Running {
+    turn: Shared<Turn>,
+    handle: tokio::task::JoinHandle<()>,
+    /// Die Antwort in der Datenbank.
+    answer: MessageId,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -55,10 +63,21 @@ enum Think {
 
 pub struct Workbench {
     core: Core,
+    store: Arc<Store>,
+    /// Warum Chats nur im Speicher liegen, falls die Datei nicht aufging.
+    store_problem: Option<String>,
+    chats: Vec<ChatSummary>,
+    /// Der offene Chat; `None` = neuer Chat, der beim ersten Senden entsteht.
+    chat: Option<ChatId>,
+    messages: Vec<StoredMessage>,
+    /// Hinweis zur letzten Aktion (z. B. Modell fehlt, Datenbankfehler).
+    notice: Option<String>,
+    confirm_delete: Option<ChatId>,
     model: String,
-    messages: Vec<Msg>,
     input: String,
-    turn: Option<(Shared<Turn>, tokio::task::JoinHandle<()>)>,
+    turn: Option<Running>,
+    /// Die Liste der gespeicherten Chats steht links neben dem Verlauf.
+    show_chats: bool,
     /// Die Einstellungen stehen rechts neben dem Verlauf.
     show_settings: bool,
     /// Der leere Chat bittet darum, die Modelle zu zeigen.
@@ -95,20 +114,40 @@ fn column(ui: &mut Ui, salt: &'static str, mut add: impl FnMut(&mut Ui)) {
 enum Act {
     Send,
     Stop,
-    Clear,
-    Regenerate,
+    NewChat,
+    Regenerate(MessageId),
     Pick(String),
     OpenLibrary,
+    OpenChat(ChatId),
+    AskDelete(ChatId),
+    Delete(ChatId),
+    KeepChat,
 }
 
 impl Workbench {
     pub fn new(core: Core) -> Self {
-        Workbench {
+        let (store, store_problem) = match Store::open_default() {
+            Ok(s) => (s, None),
+            Err(e) => (
+                Store::open_in_memory().expect("SQLite im Speicher"),
+                Some(format!("Chats werden nicht gespeichert: {e}")),
+            ),
+        };
+        // Beim Start: hängengebliebene Antworten als unterbrochen markieren.
+        let notice = store.recover_interrupted().err().map(|e| e.to_string());
+        let mut wb = Workbench {
             core,
-            model: String::new(),
+            store: Arc::new(store),
+            store_problem,
+            chats: Vec::new(),
+            chat: None,
             messages: Vec::new(),
+            notice,
+            confirm_delete: None,
+            model: String::new(),
             input: String::new(),
             turn: None,
+            show_chats: true,
             show_settings: false,
             open_library: false,
             system_prompt: String::new(),
@@ -123,14 +162,15 @@ impl Workbench {
             ctx_len: 0,
             gpu: GpuMode::Auto,
             think: Think::Auto,
-        }
+        };
+        wb.reload_chats();
+        wb
     }
 
     pub fn select_model(&mut self, full_name: String) {
         if self.model != full_name {
-            self.stop();
             self.model = full_name;
-            self.messages.clear();
+            self.new_chat();
         }
     }
 
@@ -139,17 +179,151 @@ impl Workbench {
         std::mem::take(&mut self.open_library)
     }
 
+    /// Leert die Ansicht; der Chat entsteht beim ersten Senden.
+    fn new_chat(&mut self) {
+        self.stop();
+        self.chat = None;
+        self.messages.clear();
+        self.notice = None;
+    }
+
+    fn open_chat(&mut self, id: ChatId) {
+        self.stop();
+        self.notice = None;
+        // Eine Antwort eines anderen Prozesses, der inzwischen weg ist.
+        if let Err(e) = self.store.recover_interrupted() {
+            self.notice = Some(e.to_string());
+        }
+        match self.store.chat(id) {
+            Ok(Some(c)) => {
+                self.chat = Some(id);
+                self.model = c.model;
+                self.system_prompt = c.system_prompt.unwrap_or_default();
+                self.reload_messages();
+            }
+            Ok(None) => self.notice = Some(format!("Chat {id} gibt es nicht mehr")),
+            Err(e) => self.notice = Some(e.to_string()),
+        }
+        self.reload_chats();
+    }
+
+    fn delete_chat(&mut self, id: ChatId) {
+        if self.chat == Some(id) {
+            self.new_chat();
+        }
+        if let Err(e) = self.store.delete_chat(id) {
+            self.notice = Some(e.to_string());
+        }
+        self.reload_chats();
+    }
+
+    fn reload_chats(&mut self) {
+        match self.store.list_chats() {
+            Ok(c) => self.chats = c,
+            Err(e) => self.notice = Some(e.to_string()),
+        }
+    }
+
+    fn reload_messages(&mut self) {
+        let Some(id) = self.chat else {
+            self.messages.clear();
+            return;
+        };
+        match self.store.messages(id) {
+            Ok(m) => self.messages = m,
+            Err(e) => self.notice = Some(e.to_string()),
+        }
+    }
+
     pub fn ui(&mut self, ui: &mut Ui) {
         self.collect_finished_turn();
+        let act: Cell<Option<Act>> = Cell::new(None);
         Row::new().fill().pad(Pad::Regular).gap(Gap::Section).show(ui, |ui, _| {
-            self.chat(ui);
+            if self.show_chats {
+                self.chat_list(ui, &act);
+            }
+            self.chat(ui, &act);
             if self.show_settings {
                 self.inspector(ui);
             }
         });
+        let busy = self.turn.is_some();
+        match act.take() {
+            Some(Act::Send) if !busy && !self.model.is_empty() && !self.input.trim().is_empty() => self.send(),
+            Some(Act::Stop) => self.stop(),
+            Some(Act::NewChat) => self.new_chat(),
+            Some(Act::Regenerate(answer)) if !busy => self.regenerate(answer),
+            Some(Act::Pick(model)) => self.select_model(model),
+            Some(Act::OpenLibrary) => self.open_library = true,
+            Some(Act::OpenChat(id)) if self.chat != Some(id) => self.open_chat(id),
+            Some(Act::AskDelete(id)) => self.confirm_delete = Some(id),
+            Some(Act::Delete(id)) => {
+                self.confirm_delete = None;
+                self.delete_chat(id);
+            }
+            Some(Act::KeepChat) => self.confirm_delete = None,
+            _ => {}
+        }
     }
 
-    fn chat(&mut self, ui: &mut Ui) {
+    /// Links: die gespeicherten Chats, der jüngste oben.
+    fn chat_list(&self, ui: &mut Ui, act: &Cell<Option<Act>>) {
+        let busy = self.turn.is_some();
+        Stack::new()
+            .sizing(Sizing::FillHeight)
+            .surface(SurfaceKind::Panel)
+            .pad(Pad::Regular)
+            .gap(Gap::Tight)
+            .least_width(LeastWidth::SideMenu)
+            .scroll(Scroll::vertical())
+            .header(|ui, _| {
+                if Button::new("Neuer Chat").icon(IconId::new("plus")).sizing(Sizing::FillWidth).show(ui).clicks > 0 {
+                    act.set(Some(Act::NewChat));
+                }
+            })
+            .show(ui, |ui, _| {
+                if self.chats.is_empty() {
+                    muted(ui, "Noch keine Chats.");
+                }
+                for c in &self.chats {
+                    let selected = self.chat == Some(c.id);
+                    if self.confirm_delete == Some(c.id) {
+                        Stack::new().fill_width().surface(SurfaceKind::Sunken).pad(Pad::Regular).gap(Gap::Tight).id_salt(("confirm", c.id)).show(ui, |ui, _| {
+                            Text::new(format!("„{}“ löschen?", short(&c.title, 24))).show(ui);
+                            Row::new().gap(Gap::Item).show(ui, |ui, _| {
+                                if Button::new("Löschen").variant(Variant::DANGER).show(ui).clicks > 0 {
+                                    act.set(Some(Act::Delete(c.id)));
+                                }
+                                if Button::new("Behalten").show(ui).clicks > 0 {
+                                    act.set(Some(Act::KeepChat));
+                                }
+                            });
+                        });
+                        continue;
+                    }
+                    let title = if c.title.is_empty() { "(leer)".to_string() } else { short(&c.title, 26) };
+                    Row::new().fill_width().gap(Gap::Tight).id_salt(("chat", c.id)).show(ui, |ui, _| {
+                        let open = Button::new(title.clone())
+                            .detail(short(&c.model, 30))
+                            .variant(if selected { Variant::look(Emphasis::Filled, Tone::Neutral) } else { Variant::GHOST })
+                            .align(HAlign::Start)
+                            .tooltip(c.title.clone())
+                            .sizing(Sizing::FillWidth)
+                            .show(ui)
+                            .clicks
+                            > 0;
+                        if open {
+                            act.set(Some(Act::OpenChat(c.id)));
+                        }
+                        if selected && !busy && IconButton::new(IconId::new("trash")).label("Chat löschen").tooltip("Chat löschen").show(ui).clicks > 0 {
+                            act.set(Some(Act::AskDelete(c.id)));
+                        }
+                    });
+                }
+            });
+    }
+
+    fn chat(&mut self, ui: &mut Ui, act: &Cell<Option<Act>>) {
         let busy = self.turn.is_some();
         let can_send = !self.model.is_empty() && !self.input.trim().is_empty();
         let models = self.core.models.get();
@@ -168,16 +342,16 @@ impl Workbench {
         picks.truncate(4);
         let speed = self.messages.iter().rev().find_map(|m| m.metrics.as_ref()?.tokens_per_second.get().map(|t| format!("{t:.1} Tokens/s")));
         let before = self.model.clone();
-        let act: Cell<Option<Act>> = Cell::new(None);
         {
-            let Workbench { input, messages, turn, model, show_settings, .. } = self;
-            let (act, no_model, ready) = (&act, model.is_empty(), list.is_some());
+            let Workbench { input, messages, turn, model, show_settings, show_chats, store_problem, notice, .. } = self;
+            let (no_model, ready) = (model.is_empty(), list.is_some());
             Stack::new()
                 .fill()
                 .gap(Gap::Section)
                 .scroll(Scroll::vertical().anchored_end())
                 .header(|ui, _| {
                     Row::new().fill_width().gap(Gap::Item).show(ui, |ui, _| {
+                        ToggleButton::new("Chats", Bind::bound(&mut *show_chats)).icon(IconId::new("panel_left")).icon_only().tooltip("Gespeicherte Chats").show(ui);
                         Stack::new().fill_width().show(ui, |ui, _| {
                             Row::new().gap(Gap::Item).show(ui, |ui, _| {
                                 if ready {
@@ -195,7 +369,7 @@ impl Workbench {
                             });
                         });
                         if IconButton::new(IconId::new("plus")).label("Neuer Chat").tooltip("Neuer Chat").show(ui).clicks > 0 {
-                            act.set(Some(Act::Clear));
+                            act.set(Some(Act::NewChat));
                         }
                         ToggleButton::new("Einstellungen", Bind::bound(&mut *show_settings))
                             .icon(IconId::new("adjustments"))
@@ -236,6 +410,12 @@ impl Workbench {
                 })
                 .show(ui, |ui, _| {
                     column(ui, "verlauf", |ui| {
+                        if let Some(p) = store_problem.as_ref() {
+                            Notice::new(Tone::Warn, p.clone()).show(ui);
+                        }
+                        if let Some(n) = notice.as_ref() {
+                            Notice::new(Tone::Bad, n.clone()).show(ui);
+                        }
                         if no_model {
                             welcome(ui, ready, &picks, act);
                         } else if messages.is_empty() && turn.is_none() {
@@ -244,15 +424,22 @@ impl Workbench {
                                 muted(ui, "Schreib unten die erste Nachricht.");
                             });
                         }
-                        let last = messages.len().saturating_sub(1);
-                        for (i, m) in messages.iter().enumerate() {
-                            let actions = if i == last && !busy { Actions::CopyAndRegenerate } else { Actions::Copy };
-                            message(ui, i, m.role, &m.text, &m.reasoning, m.metrics.as_ref(), m.error.as_deref(), actions, act);
+                        let own = turn.as_ref().map(|r| r.answer);
+                        let last = messages.last().map(|m| m.id);
+                        for m in messages.iter() {
+                            if Some(m.id) == own {
+                                continue; // läuft gerade: unten live
+                            }
+                            let actions = match m.parent_id {
+                                Some(_) if Some(m.id) == last && own.is_none() => Actions::CopyAndRegenerate,
+                                _ => Actions::Copy,
+                            };
+                            stored_message(ui, m, actions, act);
                         }
-                        if let Some((turn, _)) = turn {
-                            let t = turn.get();
+                        if let Some(r) = turn {
+                            let t = r.turn.get();
                             if !t.text.is_empty() {
-                                message(ui, messages.len(), Role::Assistant, &t.text, &t.reasoning, None, None, Actions::None, act);
+                                message(ui, -1, Role::Assistant, &t.text, &t.reasoning, None, None, Actions::None, act);
                             } else {
                                 waiting(ui, &t);
                             }
@@ -263,18 +450,6 @@ impl Workbench {
         if self.model != before {
             let picked = std::mem::replace(&mut self.model, before);
             self.select_model(picked);
-        }
-        match act.take() {
-            Some(Act::Send) if !busy && can_send => self.send(),
-            Some(Act::Stop) => self.stop(),
-            Some(Act::Clear) => {
-                self.stop();
-                self.messages.clear();
-            }
-            Some(Act::Regenerate) if !busy => self.regenerate(),
-            Some(Act::Pick(model)) => self.select_model(model),
-            Some(Act::OpenLibrary) => self.open_library = true,
-            _ => {}
         }
     }
 
@@ -372,74 +547,86 @@ impl Workbench {
         s
     }
 
+    /// Ist die Antwort fertig, steht sie schon in der Datenbank: neu lesen.
     fn collect_finished_turn(&mut self) {
-        let finished = self.turn.as_ref().is_some_and(|(t, _)| t.lock().done);
+        let finished = self.turn.as_ref().is_some_and(|r| r.turn.lock().done);
         if finished {
-            let (turn, _) = self.turn.take().expect("geprüft");
-            let t = turn.get();
-            self.messages.push(Msg { role: Role::Assistant, text: t.text, reasoning: t.reasoning, metrics: t.metrics, error: t.error });
+            let r = self.turn.take().expect("geprüft");
+            if let Some(e) = r.turn.lock().save_error.take() {
+                self.notice = Some(format!("Antwort nicht vollständig gespeichert: {e}"));
+            }
+            self.reload_messages();
+            self.reload_chats();
             // Das Modell ist jetzt geladen; die Liste soll es zeigen.
             self.core.refresh_models();
         }
     }
 
+    /// Bricht die laufende Antwort ab. Der Schreiber speichert beim Verwerfen
+    /// den bisherigen Stand als „abgebrochen“; darauf wird kurz gewartet.
     fn stop(&mut self) {
-        if let Some((turn, handle)) = self.turn.take() {
-            handle.abort();
-            let t = turn.get();
-            self.messages.push(Msg {
-                role: Role::Assistant,
-                text: t.text,
-                reasoning: t.reasoning,
-                metrics: None,
-                error: Some("abgebrochen".into()),
-            });
+        if let Some(r) = self.turn.take() {
+            r.handle.abort();
+            let _ = self.core.rt.block_on(r.handle);
+            self.reload_messages();
+            self.reload_chats();
         }
+    }
+
+    fn model_entry(&mut self) -> Option<ModelEntry> {
+        let models = self.core.models.get();
+        let entry = models.ready().and_then(|l| l.models.iter().find(|m| m.full_name() == self.model).cloned());
+        if entry.is_none() {
+            self.notice = Some(format!("Modell {} nicht mehr vorhanden", self.model));
+        }
+        entry
     }
 
     fn send(&mut self) {
-        let text = std::mem::take(&mut self.input);
-        self.messages.push(Msg { role: Role::User, text: text.trim().to_string(), reasoning: String::new(), metrics: None, error: None });
-        self.start_turn();
-    }
-
-    /// Verwirft die letzte Antwort und fragt mit demselben Verlauf noch einmal.
-    fn regenerate(&mut self) {
-        if self.messages.last().is_some_and(|m| m.role == Role::Assistant) {
-            self.messages.pop();
-        }
-        if self.messages.last().is_some_and(|m| m.role == Role::User) {
-            self.start_turn();
-        }
-    }
-
-    /// Schickt den Verlauf an das Modell; die Antwort läuft im Hintergrund ein.
-    fn start_turn(&mut self) {
-        let models = self.core.models.get();
-        let Some(entry) = models.ready().and_then(|l| l.models.iter().find(|m| m.full_name() == self.model).cloned()) else {
-            self.messages.push(Msg {
-                role: Role::Assistant,
-                text: String::new(),
-                reasoning: String::new(),
-                metrics: None,
-                error: Some(format!("Modell {} nicht mehr vorhanden", self.model)),
-            });
-            return;
-        };
-
-        let mut history: Vec<ChatMessage> = Vec::new();
-        if !self.system_prompt.trim().is_empty() {
-            history.push(ChatMessage::new(Role::System, self.system_prompt.clone()));
-        }
-        // Nur erfolgreiche Antworten gehören in den nächsten Prompt, Denkschritte nie.
-        for m in &self.messages {
-            if m.error.is_none() && !m.text.is_empty() {
-                history.push(ChatMessage::new(m.role, m.text.clone()));
+        let Some(entry) = self.model_entry() else { return };
+        self.notice = None;
+        let system = Some(self.system_prompt.as_str()).filter(|s| !s.trim().is_empty());
+        let saved = (|| -> llmc_store::Result<(ChatId, MessageId)> {
+            let chat = match self.chat {
+                Some(c) => {
+                    self.store.set_system_prompt(c, system)?;
+                    c
+                }
+                None => self.store.create_chat(&self.model, system)?,
+            };
+            // Die Frage liegt in der Datenbank, bevor die Anfrage rausgeht.
+            let q = self.store.add_user_message(chat, self.input.trim())?;
+            Ok((chat, q))
+        })();
+        match saved {
+            Ok((chat, q)) => {
+                self.chat = Some(chat);
+                self.input.clear();
+                self.start_answer(chat, q, entry);
             }
+            Err(e) => self.notice = Some(e.to_string()),
         }
-        let req = ChatRequest {
-            model: entry.id.clone(),
-            messages: history,
+        self.reload_chats();
+    }
+
+    /// Verwirft die letzte Antwort (auch eine gescheiterte oder unterbrochene)
+    /// und fragt mit demselben Verlauf noch einmal.
+    fn regenerate(&mut self, answer: MessageId) {
+        let Some(chat) = self.chat else { return };
+        let Some(parent) = self.messages.iter().find(|m| m.id == answer).and_then(|m| m.parent_id) else { return };
+        let Some(entry) = self.model_entry() else { return };
+        self.notice = None;
+        if let Err(e) = self.store.delete_message(answer) {
+            self.notice = Some(e.to_string());
+            return;
+        }
+        self.start_answer(chat, parent, entry);
+    }
+
+    /// Legt die Antwort auf `question` an und startet den Stream.
+    fn start_answer(&mut self, chat: ChatId, question: MessageId, entry: ModelEntry) {
+        // Sampling, Ladeoptionen und Denkschritte stehen bei der Antwort.
+        let settings = RequestSettings {
             sampling: self.sampling(),
             load: LoadOptions { context_length: (self.ctx_len > 0).then_some(self.ctx_len), gpu: self.gpu, keep_alive: None },
             think: match self.think {
@@ -447,27 +634,47 @@ impl Workbench {
                 Think::On => Some(true),
                 Think::Off => Some(false),
             },
+        };
+        let prepared = self
+            .store
+            .prompt_history(chat)
+            .and_then(|h| Ok((h, self.store.begin_answer(chat, question, &self.model, &settings)?)));
+        let (history, answer) = match prepared {
+            Ok(p) => p,
+            Err(e) => {
+                self.notice = Some(e.to_string());
+                return;
+            }
+        };
+        self.reload_messages();
+        let req = ChatRequest {
+            model: entry.id.clone(),
+            messages: history,
+            sampling: settings.sampling,
+            load: settings.load,
+            think: settings.think,
             tools: Vec::new(),
         };
 
         let turn: Shared<Turn> = Shared::default();
         let (engine, ctx, t2) = (self.core.engine.clone(), self.core.ctx.clone(), turn.clone());
+        // Wird die Aufgabe abgebrochen (Stopp), speichert der Schreiber beim
+        // Verwerfen den bisherigen Stand als „abgebrochen“.
+        let mut writer = AnswerWriter::new(self.store.clone(), answer);
         let handle = self.core.rt.spawn(async move {
             let stream = engine.chat(&entry, req);
             futures_util::pin_mut!(stream);
             while let Some(ev) = stream.next().await {
+                // Erst speichern, dann anzeigen: „fertig“ heißt, es steht in der Datenbank.
+                writer.on_event(&ev);
                 let mut t = t2.lock();
                 match ev {
                     Event::Status { phase, note } => t.phase = Some((phase, note)),
                     Event::Heartbeat => t.waited += 10,
                     Event::Reasoning { text } => t.reasoning.push_str(&text),
                     Event::Delta { text } => t.text.push_str(&text),
-                    Event::Done { metrics } => {
-                        t.metrics = Some(metrics);
-                        t.done = true;
-                    }
-                    Event::Error { message } => {
-                        t.error = Some(message);
+                    Event::Done { .. } | Event::Error { .. } => {
+                        t.save_error = writer.write_error().map(str::to_string);
                         t.done = true;
                     }
                     // Die Werkbank schickt (noch) keine Tools mit.
@@ -476,15 +683,40 @@ impl Workbench {
                 drop(t);
                 ctx.request_repaint();
             }
+            writer.fail(Status::Error, "Antwortstrom endete ohne Abschluss");
             let mut t = t2.lock();
-            if !t.done {
-                t.error.get_or_insert_with(|| "Antwortstrom endete ohne Abschluss".into());
-                t.done = true;
-            }
+            t.save_error = writer.write_error().map(str::to_string);
+            t.done = true;
             drop(t);
             ctx.request_repaint();
         });
-        self.turn = Some((turn, handle));
+        self.turn = Some(Running { turn, handle, answer });
+    }
+}
+
+/// Kurzfassung für schmale Spalten.
+fn short(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut t: String = s.chars().take(max.saturating_sub(1)).collect();
+    t.push('…');
+    t
+}
+
+/// Eine gespeicherte Nachricht mit ihrem Zustand.
+fn stored_message(ui: &mut Ui, m: &StoredMessage, actions: Actions, act: &Cell<Option<Act>>) {
+    let reason = || m.error.clone().unwrap_or_default();
+    let notice = match m.status {
+        Status::Complete => None,
+        Status::Streaming => Some((Tone::Info, "Antwort läuft noch (in einem anderen Fenster oder Prozess)".to_string())),
+        Status::Interrupted => Some((Tone::Warn, format!("Unterbrochen: {}", reason()))),
+        Status::Cancelled => Some((Tone::Warn, "abgebrochen".to_string())),
+        Status::Error => Some((Tone::Bad, reason())),
+    };
+    message(ui, m.id, m.role, &m.content, &m.reasoning, m.metrics.as_ref(), notice, actions, act);
+    for (i, c) in m.tool_calls.iter().enumerate() {
+        Text::new(format!("ruft Tool {} auf: {}", c.name, c.arguments)).shade(Shade::Muted).role(TypeRole::Caption).id_salt(("tool", m.id, i)).show(ui);
     }
 }
 
@@ -508,7 +740,7 @@ fn welcome(ui: &mut Ui, ready: bool, picks: &[(String, bool)], act: &Cell<Option
                 let clicked = Button::new(name.clone())
                     .icon(IconId::new("sparkles"))
                     .detail(detail)
-                    .align(craft::ui::primitives::HAlign::Start)
+                    .align(HAlign::Start)
                     .sizing(Sizing::FillWidth)
                     .id_salt(name.as_str())
                     .show(ui)
@@ -565,12 +797,12 @@ enum Actions {
 #[allow(clippy::too_many_arguments)]
 fn message(
     ui: &mut Ui,
-    index: usize,
+    id: MessageId,
     role: Role,
     text: &str,
     reasoning: &str,
     metrics: Option<&Metrics>,
-    error: Option<&str>,
+    notice: Option<(Tone, String)>,
     actions: Actions,
     act: &Cell<Option<Act>>,
 ) {
@@ -578,7 +810,7 @@ fn message(
         // Die eigene Nachricht: als Blase. Eine kurze steht rechts, so breit wie
         // ihr Text; eine lange nimmt die Spalte und bricht in ihr um.
         let long = text.chars().count() > 40 || text.contains('\n');
-        Row::new().fill_width().align(RowAlign::End).id_salt(("message", index)).show(ui, |ui, _| {
+        Row::new().fill_width().align(RowAlign::End).id_salt(("message", id)).show(ui, |ui, _| {
             let mut bubble = Stack::new().surface(SurfaceKind::Sunken).pad(Pad::Regular);
             bubble = if long { bubble.fill_width() } else { bubble.wrap_width(WrapWidth::Dialog) };
             bubble.show(ui, |ui, _| {
@@ -587,7 +819,7 @@ fn message(
         });
         return;
     }
-    Stack::new().fill_width().gap(Gap::Stack).id_salt(("message", index)).show(ui, |ui, _| {
+    Stack::new().fill_width().gap(Gap::Stack).id_salt(("message", id)).show(ui, |ui, _| {
         if !reasoning.is_empty() {
             Section::new("Denkschritte").initially_open(false).show(ui, |ui, _| {
                 Text::new(reasoning.to_string()).shade(Shade::Muted).show(ui);
@@ -596,8 +828,8 @@ fn message(
         if !text.is_empty() {
             crate::markdown::show(ui, "antwort", text);
         }
-        if let Some(e) = error {
-            Notice::new(Tone::Bad, e.to_string()).show(ui);
+        if let Some((tone, n)) = &notice {
+            Notice::new(*tone, n.clone()).show(ui);
         }
         if actions == Actions::None {
             return;
@@ -609,7 +841,7 @@ fn message(
             if actions == Actions::CopyAndRegenerate
                 && IconButton::new(IconId::new("refresh")).label("Neu erzeugen").tooltip("Antwort neu erzeugen").show(ui).clicks > 0
             {
-                act.set(Some(Act::Regenerate));
+                act.set(Some(Act::Regenerate(id)));
             }
             if let Some(m) = metrics {
                 Text::new(metrics_line(m)).shade(Shade::Faint).role(TypeRole::Caption).show(ui);

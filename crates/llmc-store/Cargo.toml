@@ -1,0 +1,14 @@
+[package]
+name = "llmc-store"
+description = "Chatverläufe von LLM Craft in SQLite: Frage vor dem Senden, Antwort laufend fortgeschrieben"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+llmc-core.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

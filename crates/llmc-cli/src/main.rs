@@ -4,6 +4,7 @@
 //! Agenten dasselbe tun können wie ein Mensch.
 
 mod bench;
+mod chats;
 mod doctor;
 mod hub;
 mod launch;
@@ -87,6 +88,11 @@ enum Cmd {
 
     /// Misst Prompt- und Generierungstempo eines Modells bei mehreren Kontextlängen
     Bench(bench::BenchCliArgs),
+    /// Gespeicherte Chats: auflisten, zeigen, löschen (fortsetzen mit `run --chat <nr>`)
+    Chats {
+        #[command(subcommand)]
+        cmd: Option<chats::ChatsCmd>,
+    },
 
     /// Startet einen OpenAI-kompatiblen API-Server (nur localhost, außer mit Token)
     Serve(serve::ServeArgs),
@@ -124,6 +130,7 @@ async fn main() {
         Cmd::Fit { target, fit } => target::fit(&target, &fit, cli.json).await,
         Cmd::Run(args) => run::run(args, cli.json).await,
         Cmd::Bench(args) => bench::run(args, cli.json).await,
+        Cmd::Chats { cmd } => chats::run(cmd, cli.json),
         Cmd::Serve(args) => serve::run(args, cli.json).await,
         Cmd::Monitor(args) => monitor::run(args, cli.json),
         Cmd::Ui => launch::run_ui(cli.json),

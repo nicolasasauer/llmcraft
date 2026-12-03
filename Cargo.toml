@@ -17,6 +17,7 @@ llmc-engine = { path = "crates/llmc-engine" }
 llmc-infer = { path = "crates/llmc-infer" }
 llmc-commands = { path = "crates/llmc-commands" }
 llmc-web = { path = "crates/llmc-web" }
+llmc-store = { path = "crates/llmc-store" }
 
 anyhow = "1"
 thiserror = "2"
@@ -32,6 +33,7 @@ sha2 = "0.10"
 dirs = "6"
 clap = { version = "4", features = ["derive", "env"] }
 indicatif = "0.17"
+rusqlite = { version = "0.37", features = ["bundled"] }
 
 [profile.release]
 lto = "thin"

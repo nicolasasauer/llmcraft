@@ -10,6 +10,7 @@
 
 mod app;
 mod chart;
+mod home;
 mod library;
 mod markdown;
 mod monitor;

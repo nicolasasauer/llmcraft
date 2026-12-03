@@ -133,6 +133,17 @@ impl Library {
         }
     }
 
+    /// Die laufenden Downloads, der jüngste zuerst.
+    pub fn running_downloads(&self) -> Vec<crate::home::Loading> {
+        self.downloads
+            .lock()
+            .iter()
+            .rev()
+            .filter(|d| matches!(d.state, DlState::Running))
+            .map(|d| crate::home::Loading { label: d.label.clone(), fraction: d.fraction(), line: d.progress_line() })
+            .collect()
+    }
+
     pub fn take_open_in_chat(&mut self) -> Option<String> {
         self.open_in_chat.take()
     }

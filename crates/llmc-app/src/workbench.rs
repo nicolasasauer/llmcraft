@@ -179,6 +179,23 @@ impl Workbench {
         std::mem::take(&mut self.open_library)
     }
 
+    /// Die gespeicherten Chats, der jüngste zuerst.
+    pub fn chats(&self) -> &[ChatSummary] {
+        &self.chats
+    }
+
+    /// Öffnet einen gespeicherten Chat, etwa von der Startseite aus.
+    pub fn show_chat(&mut self, id: ChatId) {
+        if self.chat != Some(id) {
+            self.open_chat(id);
+        }
+    }
+
+    /// Beginnt einen neuen Chat mit dem zuletzt gewählten Modell.
+    pub fn start_new_chat(&mut self) {
+        self.new_chat();
+    }
+
     /// Leert die Ansicht; der Chat entsteht beim ersten Senden.
     fn new_chat(&mut self) {
         self.stop();
@@ -548,7 +565,7 @@ impl Workbench {
     }
 
     /// Ist die Antwort fertig, steht sie schon in der Datenbank: neu lesen.
-    fn collect_finished_turn(&mut self) {
+    pub fn collect_finished_turn(&mut self) {
         let finished = self.turn.as_ref().is_some_and(|r| r.turn.lock().done);
         if finished {
             let r = self.turn.take().expect("geprüft");

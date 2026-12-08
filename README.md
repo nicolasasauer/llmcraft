@@ -21,6 +21,7 @@ Der erste Build dauert länger, weil die Desktop-App das Craft-Framework aus
 
 `llmcraft` ist auf dem Craft-Framework gebaut wie DeckCraft und die übrigen Crafts (egui, `ShellApp`, `AppShell`):
 
+- **Start:** Kennzahlen (freier Grafikspeicher, geladenes Modell, Modelle, Chats), je Modell eine Kachel, die den Chat damit öffnet, die letzten Chats und laufende Downloads.
 - **Bibliothek:** Modelle aller Backends, Suche auf Hugging Face, Dateien eines Repos mit Hardware-Ampel je Quantisierung und Kontextlänge, Download mit Fortschritt.
 - **Chat:** links die gespeicherten Chats (öffnen, neu, löschen), in der Mitte Verlauf, Phasen des Sendevorgangs, Denkschritte (live, danach eingeklappt), Messwerte; rechts Einstellungen für System-Prompt, Temperatur, Kontext, GPU und Denkschritte. Unterbrochene, abgebrochene oder gescheiterte Antworten zeigen ihren halben Text mit Grund und einem Knopf „Neu generieren“.
 - **System:** Backends, GPUs, Arbeitsspeicher und Ordner, wie `doctor`.
